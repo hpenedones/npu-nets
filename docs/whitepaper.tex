@@ -305,16 +305,16 @@ to run; the larger-batch rows vary more because the host becomes the limit.
 \toprule
 Configuration & Batch size & Wall throughput & Kernel throughput & Wall/kernel \\
 \midrule
-$H=32$, $L=30$, depth 32 & $B=8$  & 3.15M samples/s & 3.13M samples/s & 100\% \\
-$H=32$, $L=30$, depth 32 & $B=64$ & 16.5M samples/s & 16.9M samples/s & 98\% \\
-$H=32$, $L=30$, depth 64 & $B=128$ & 30--35M samples/s & 39.7M samples/s & 76--89\% \\
-$H=64$, $L=30$, depth 64 & $B=128$ & 16.5M samples/s & 17.0M samples/s & 97\% \\
+$H=32$, $L=30$, 32 per dispatch & $B=8$  & 3.15M samples/s & 3.13M samples/s & 100\% \\
+$H=32$, $L=30$, 32 per dispatch & $B=64$ & 16.5M samples/s & 16.9M samples/s & 98\% \\
+$H=32$, $L=30$, 64 per dispatch & $B=128$ & 30--35M samples/s & 39.7M samples/s & 76--89\% \\
+$H=64$, $L=30$, 64 per dispatch & $B=128$ & 16.5M samples/s & 17.0M samples/s & 97\% \\
 \bottomrule
 \end{tabular}
 \caption{Repeated-sample throughput of the fully on-array $L=30$ pipeline
-(stream depth is the number of batches per dispatch). The same bitstream scales
+(``dispatch'' column: batches sent per kernel launch; the same 32 tiles loop over them). The same bitstream scales
 from 3.15M to 16.5M samples/s as $B$ grows from 8 to 64. At $B=128$ the host
-packing, not the array, becomes the limit. Stream depths above 64 failed to
+packing, not the array, becomes the limit. More than 64 batches per dispatch failed to
 compile in our toolchain.}
 \label{tab:higgs-throughput}
 \end{table}
@@ -455,7 +455,7 @@ The next steps are correspondingly focused. The most direct modeling lever is
 to push the on-array model harder on accuracy: longer training schedules,
 stronger regularization, and mild architectural tweaks that preserve the
 32-tile footprint. On the systems side, genuine kernel-side gains remain
-valuable: increasing stream depth toward the per-DMA descriptor limit,
+valuable: increasing batches per dispatch toward the per-DMA descriptor limit,
 overlapping the device-to-host transfer of one chunk with the host-to-device
 transfer of the next, or revisiting the MMUL tiling so that more compute is
 packed into each kernel invocation. Energy-efficiency characterization also

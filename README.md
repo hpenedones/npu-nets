@@ -23,7 +23,7 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 | --- | --- |
 | Throughput | `H=32, L=30`, full-NPU, **16.5M samples/s** wall-clock at `B=64` (**3.15M** at `B=8`) |
 | Accuracy | `H=32, L=30`, **77.21%** NPU test acc. (500k samples), **0.8574** val ROC AUC |
-| Larger stream | `B=128`, `stream_depth=64`: **30–35M samples/s** (kernel ceiling 39.7M; host packing limits) |
+| Larger dispatch | `B=128`, 64 batches per dispatch (`--stream-depth 64`): **30–35M samples/s** (kernel ceiling 39.7M; host packing limits) |
 | Wider model | `H=64, L=30`: **77.70%** test acc., 16.5M samples/s |
 | CPU / GPU baselines (same host) | CPU **1.53M** samples/s peak (PyTorch, `B=4096`); eager bf16 PyTorch on the iGPU ~6M |
 | Validated NPU platform | AMD Ryzen AI 9 HX 370 / XDNA 2 |
@@ -179,7 +179,10 @@ python -m resmlp.streaming_infer build/higgs_full_h32_l30/resmlp_best.pt \
   --bench-samples 50000000
 ```
 
-The paper throughput table uses `stream_depth=32` and reports `B=8` and `B=64`.
+In this README, "batches per dispatch" is the `--stream-depth` flag: how many
+batches the host sends per kernel launch. It does not use more tiles; the same
+32 tiles loop over the batches. The paper throughput table uses 32 batches per
+dispatch and reports `B=8` and `B=64`.
 The raw-input full-NPU checkpoint (trained on the local AMD GPU, 20 epochs)
 measures **3.15M samples/s** at `B=8` and **16.5M samples/s** at `B=64`.
 
@@ -194,7 +197,7 @@ python -m resmlp.cpu_baseline \
 
 On the same 12-core Ryzen AI host the peak CPU throughput is about
 `1.53M samples/s` (PyTorch, `B=4096`), so the NPU path is roughly `11×` faster
-at `B=64` and `~20×` at `B=128`, `stream_depth=64`.
+at `B=64` and `~20×` at `B=128` with 64 batches per dispatch.
 
 ## Historical material
 
