@@ -36,6 +36,7 @@ class StreamingResMLP(AIEOperatorBase):
         B=8,
         num_cols=8,
         stream_depth=32,
+        fuse=1,
         context=None,
         input_dim=None,
         output_dim=None,
@@ -49,6 +50,7 @@ class StreamingResMLP(AIEOperatorBase):
         self.num_cols = num_cols
         self.num_tiles = num_cols * ROWS_PER_COL
         self.stream_depth = stream_depth
+        self.fuse = fuse
         self._insts_synced = False
 
         if input_dim is None or output_dim is None:
@@ -60,7 +62,7 @@ class StreamingResMLP(AIEOperatorBase):
 
         packed_weights_by_tile = np.asarray(packed_weights_by_tile)
         expected_residual_tiles = self.num_tiles - 2
-        expected_residual_shape = (expected_residual_tiles, H * H)
+        expected_residual_shape = (expected_residual_tiles, fuse * H * H)
         if packed_weights_by_tile.shape != expected_residual_shape:
             raise ValueError(
                 f"Expected packed_weights_by_tile shape {expected_residual_shape}, "
@@ -119,7 +121,7 @@ class StreamingResMLP(AIEOperatorBase):
         build_dir = Path(__file__).resolve().parent.parent / "build"
         build_dir.mkdir(parents=True, exist_ok=True)
         path = build_dir / (
-            f"resmlp_streaming_{stem}_{self.num_tiles}t_b{self.B}_h{self.H}_{self.weight_tag}.npy"
+            f"resmlp_streaming_{stem}_{self.num_tiles}t_f{self.fuse}_b{self.B}_h{self.H}_{self.weight_tag}.npy"
         )
         if not path.exists():
             np.save(path, np.asarray(array), allow_pickle=False)
@@ -145,7 +147,7 @@ class StreamingResMLP(AIEOperatorBase):
             self.head_bias_path,
         ]
 
-        residual_kernel_tag = f"body_b{B}_h{H}_{residual_kernel_fp}"
+        residual_kernel_tag = f"body_b{B}_h{H}_f{self.fuse}_{residual_kernel_fp}"
         residual_archive_name = f"{prefix}body_{residual_kernel_tag}.a"
         residual_kernel_flags = [
             f"-DDIM_M={B}",
@@ -153,6 +155,8 @@ class StreamingResMLP(AIEOperatorBase):
             f"-DDIM_N={H}",
             "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
         ]
+        if self.fuse > 1:
+            residual_kernel_flags.append(f"-DFUSE={self.fuse}")
         linear_source = SourceArtifact.new(project_dir / "aie_kernels" / "matmul_bias.cc")
         embed_kernel_tag = f"embed_b{B}_k{self.input_dim_device}_n{H}_{linear_kernel_fp}"
         head_kernel_tag = f"head_b{B}_k{H}_n{self.output_dim_device}_{linear_kernel_fp}"
@@ -209,6 +213,7 @@ class StreamingResMLP(AIEOperatorBase):
             "B": B,
             "num_cols": self.num_cols,
             "stream_depth": self.stream_depth,
+            "fuse": self.fuse,
             "residual_archive_name": residual_archive_name,
             "residual_weights_path": str(self.residual_weights_path),
             "input_dim_device": self.input_dim_device,
@@ -225,7 +230,7 @@ class StreamingResMLP(AIEOperatorBase):
         input_tag = f"in{self.input_dim_device}_out{self.output_dim_device}"
 
         mlir_artifact = PythonGeneratedMLIRArtifact.new(
-            f"{prefix}{B}x{H}_{self.num_cols}col_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.mlir",
+            f"{prefix}{B}x{H}_{self.num_cols}col_f{self.fuse}_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.mlir",
             import_path=operator_dir / "streaming_design.py",
             callback_fn="snake_streaming_pipeline",
             callback_kwargs=callback_kwargs,
@@ -233,11 +238,11 @@ class StreamingResMLP(AIEOperatorBase):
         )
 
         xclbin_artifact = XclbinArtifact.new(
-            f"{prefix}{B}x{H}_{self.num_cols}col_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.xclbin",
+            f"{prefix}{B}x{H}_{self.num_cols}col_f{self.fuse}_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.xclbin",
             depends=[mlir_artifact, *archive_artifacts],
         )
         insts_artifact = InstsBinArtifact.new(
-            f"{prefix}{B}x{H}_{self.num_cols}col_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.bin",
+            f"{prefix}{B}x{H}_{self.num_cols}col_f{self.fuse}_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.bin",
             depends=[mlir_artifact],
         )
         return xclbin_artifact, insts_artifact

@@ -25,11 +25,14 @@ def _stream_loop(stream_depth):
     return range_(stream_depth) if stream_depth > 1 else range(1)
 
 
-def _residual_worker(of_in, of_out, weight_buf, kern, stream_depth):
+def _residual_worker(of_in, of_out, weight_buf, scratch_buf, kern, stream_depth):
     for _ in _stream_loop(stream_depth):
         x = of_in.acquire(1)
         y = of_out.acquire(1)
-        kern(x, weight_buf, y)
+        if scratch_buf is None:
+            kern(x, weight_buf, y)
+        else:
+            kern(x, weight_buf, y, scratch_buf)
         of_in.release(1)
         of_out.release(1)
 
@@ -64,6 +67,7 @@ def snake_streaming_pipeline(
     B=8,
     num_cols=8,
     stream_depth=32,
+    fuse=1,
     residual_archive_name="resmlp_streaming_kernel.a",
     residual_weights_path=None,
     embed_archive_name=None,
@@ -78,7 +82,7 @@ def snake_streaming_pipeline(
     """Generate the forward-only full-NPU residual snake with compile-time embedded weights."""
     assert 1 <= num_cols <= 8
     assert B % TILE_BLOCK == 0 and H % TILE_BLOCK == 0
-    assert stream_depth >= 1
+    assert stream_depth >= 1 and fuse >= 1
     if residual_weights_path is None:
         raise ValueError("residual_weights_path is required for streaming inference")
     if embed_archive_name is None or head_archive_name is None:
@@ -99,17 +103,26 @@ def snake_streaming_pipeline(
     fifo_depth = 1 if stream_depth == 1 else 2
 
     hidden_ty = np.ndarray[(B * H,), np.dtype[bfloat16]]
-    hidden_wt_ty = np.ndarray[(H * H,), np.dtype[bfloat16]]
-    residual_kernel = Kernel(
-        "matmul_relu_skip_infer_bf16",
-        residual_archive_name,
-        [hidden_ty, hidden_wt_ty, hidden_ty],
-    )
+    # fuse > 1: each tile holds `fuse` weight matrices and runs that many
+    # residual blocks per activation tile, ping-ponging through a scratch buffer.
+    hidden_wt_ty = np.ndarray[(fuse * H * H,), np.dtype[bfloat16]]
+    if fuse == 1:
+        residual_kernel = Kernel(
+            "matmul_relu_skip_infer_bf16",
+            residual_archive_name,
+            [hidden_ty, hidden_wt_ty, hidden_ty],
+        )
+    else:
+        residual_kernel = Kernel(
+            "matmul_relu_skip_fused_bf16",
+            residual_archive_name,
+            [hidden_ty, hidden_wt_ty, hidden_ty, hidden_ty],
+        )
 
     residual_tiles = num_tiles - 2
     packed_residual_weights = _load_bf16_array(
         residual_weights_path,
-        (residual_tiles, H * H),
+        (residual_tiles, fuse * H * H),
         "packed residual weights",
     )
     packed_embed_weights = _load_bf16_array(
@@ -189,6 +202,7 @@ def snake_streaming_pipeline(
             initial_value=np.array(packed_residual_weights[idx], dtype=np.dtype("bfloat16"), copy=True),
             name=f"weights_{idx}",
         )
+        scratch_buf = None if fuse == 1 else Buffer(type=hidden_ty, name=f"scratch_{idx}")
         workers.append(
             Worker(
                 _residual_worker,
@@ -196,6 +210,7 @@ def snake_streaming_pipeline(
                     hidden_fifos[idx].cons(),
                     hidden_fifos[idx + 1].prod(),
                     weight_buf,
+                    scratch_buf,
                     residual_kernel,
                     stream_depth,
                 ],
@@ -251,6 +266,7 @@ if __name__ == "__main__":
     p.add_argument("--B", type=int, default=8)
     p.add_argument("--cols", type=int, default=8)
     p.add_argument("--stream-depth", type=int, default=32)
+    p.add_argument("--fuse", type=int, default=1)
     p.add_argument("--residual-archive-name", default="resmlp_streaming_kernel.a")
     p.add_argument("--residual-weights-path", required=True)
     p.add_argument("--embed-archive-name", required=True)
@@ -269,6 +285,7 @@ if __name__ == "__main__":
         B=args.B,
         num_cols=args.cols,
         stream_depth=args.stream_depth,
+        fuse=args.fuse,
         residual_archive_name=args.residual_archive_name,
         residual_weights_path=args.residual_weights_path,
         embed_archive_name=args.embed_archive_name,

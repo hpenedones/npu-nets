@@ -255,4 +255,23 @@ void matmul_relu_skip_infer_bf16(bfloat16 *a, bfloat16 *w, bfloat16 *c)
     matmul_relu<bfloat16, (DIM_M / 8), (DIM_K / 8), (DIM_N / 8), false>(a, w, c);
 }
 
+// Block fusion: apply FUSE residual blocks back-to-back from L1.
+// w holds FUSE weight matrices, each [H x H] tiled, concatenated. Block f
+// reads the previous block's output and writes to c or scratch, alternating
+// so the last block lands in c (a is never overwritten; in-place is unsafe
+// because every output block needs the whole input row).
+#ifdef FUSE
+void matmul_relu_skip_fused_bf16(bfloat16 *a, bfloat16 *w, bfloat16 *c, bfloat16 *scratch)
+{
+    static_assert(DIM_K == DIM_N, "Fusion needs square layers");
+    constexpr unsigned wsize = DIM_K * DIM_N;
+    const bfloat16 *src = a;
+    for (unsigned f = 0; f < FUSE; ++f) {
+        bfloat16 *dst = (((FUSE - 1 - f) & 1) == 0) ? c : scratch;
+        matmul_relu<bfloat16, (DIM_M / 8), (DIM_K / 8), (DIM_N / 8), false>(src, w + f * wsize, dst);
+        src = dst;
+    }
+}
+#endif
+
 } // extern "C"

@@ -158,6 +158,31 @@ python -m resmlp.train \
 The residual body uses 30 layers so that embed and head each get one of the 32
 NPU tiles.
 
+### Optional: block fusion (`--fuse F`)
+
+At `H=32` the pipeline is data-movement bound, so extra FLOPs per tile are cheap.
+With `--fuse F` each residual tile keeps `F` weight matrices in L1 and runs `F`
+residual blocks back-to-back (ping-ponging through a scratch buffer), emitting
+activations only after the last one: `30*F` layers on the same 32 tiles with
+unchanged inter-tile traffic. Train with `--num-layers $((30*F))` and run
+`streaming_infer ... --fuse F`. `python -m resmlp.verify_fusion --fuse F`
+checks the NPU against PyTorch with random weights (F up to 24 fits in L1 at H=32).
+
+Kernel-only throughput (`stream_depth=64`, random weights, 40M samples):
+
+| F | layers | B=64 Msamples/s | B=64 TFLOPS | B=128 Msamples/s | B=128 TFLOPS |
+|--:|-------:|----------------:|------------:|-----------------:|-------------:|
+| 1 | 30  | 23.0 | 1.47 | 34.5 | 2.21 |
+| 2 | 60  | 17.5 | 2.20 | 21.4 | 2.69 |
+| 4 | 120 | 10.9 | 2.71 | 11.9 | 2.96 |
+| 8 | 240 | 6.0  | 2.95 | 6.3  | 3.09 |
+| 16 | 480 | 3.3 | 3.24 | 3.4  | 3.31 |
+
+Utilization rises by 1.5x (B=128) to 2.2x (B=64) up to F=16, saturating near
+3.3 TFLOPS once compute-bound. HIGGS (10 epochs of the recipe above, val):
+F=1 76.92% (NPU 76.87%), F=2 77.07% (NPU 77.03%), F=4 76.96% (NPU 76.77%).
+F=2 gives a small (+0.15 pt) accuracy gain for ~0.6x the samples/s; F=4 does not help.
+
 ### 3. Benchmark the conveyor-belt NPU path
 
 ```bash
