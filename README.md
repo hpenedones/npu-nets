@@ -21,9 +21,11 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 
 | Result | Value |
 | --- | --- |
-| Throughput | `H=32, L=30`, full-NPU, **14.08M samples/s** wall-clock at `B=64` (**2.44M** at `B=8`) |
-| Accuracy | `H=32, L=30`, **76.61%** test acc., **0.8507** ROC AUC |
-| CPU baseline (same host) | **0.98M** samples/s peak (12-core Ryzen AI, NumPy) — NPU is ~14× faster at best operating points |
+| Throughput | `H=32, L=30`, full-NPU, **16.5M samples/s** wall-clock at `B=64` (**3.15M** at `B=8`) |
+| Accuracy | `H=32, L=30`, **77.21%** NPU test acc. (500k samples), **0.8574** val ROC AUC |
+| Larger stream | `B=128`, `stream_depth=64`: **30–35M samples/s** (kernel ceiling 39.7M; host packing limits) |
+| Wider model | `H=64, L=30`: **77.70%** test acc., 16.5M samples/s |
+| CPU / GPU baselines (same host) | CPU **1.53M** samples/s peak (PyTorch, `B=4096`); eager bf16 PyTorch on the iGPU ~6M |
 | Validated NPU platform | AMD Ryzen AI 9 HX 370 / XDNA 2 |
 
 ## Direct mapping from network to hardware
@@ -55,10 +57,16 @@ A few design rules follow directly from the hardware:
 - widths and batch sizes are chosen in multiples of 8 to match the MMUL path
 - the first tile runs the padded `32 -> H` embed; the last tile runs the
   padded `H -> 8` head; the remaining 30 tiles run the residual body
+- training-set standardization is folded into the embed weights at export, so
+  the NPU receives raw features and runs every learned operation on-array
 - the full 32-tile array is used end-to-end; there is no CPU embed or CPU head
-  on the inference hot path
-- the current leader is `H=32, L=30`, which reaches about `14.08M` samples/s at
+  or CPU normalization on the inference hot path
+- the current leader is `H=32, L=30`, which reaches about `16.5M` samples/s at
   `B=64`
+
+Checkpoints created by the current training code include the normalization
+statistics needed for raw-input inference. Older checkpoints remain supported,
+but still expect standardized features on the host.
 
 This is the reason the codebase stays small: the model, runtime contract, and
 hardware mapping line up closely enough that the paper can be validated without
@@ -122,7 +130,9 @@ source /opt/xilinx/xrt/setup.sh
 
 `requirements.txt` covers the pip-installable Python dependencies kept in this
 repository. The hardware path still depends on a working XRT installation and
-an editable `IRON` checkout.
+an editable `IRON` checkout. The tested combination is `mlir-aie==1.2.1` with
+IRON at commit `897d04e`; `mlir-aie` 1.3.x removed APIs this code imports and
+hangs compilation.
 
 ## Reproducing the paper path
 
@@ -170,8 +180,8 @@ python -m resmlp.streaming_infer build/higgs_full_h32_l30/resmlp_best.pt \
 ```
 
 The paper throughput table uses `stream_depth=32` and reports `B=8` and `B=64`.
-The full-NPU checkpoint reaches about **2.44M samples/s** at `B=8` and
-**14.08M samples/s** at `B=64`.
+The raw-input full-NPU checkpoint (trained on the local AMD GPU, 20 epochs)
+measures **3.15M samples/s** at `B=8` and **16.5M samples/s** at `B=64`.
 
 ### 4. Compare to the same-host CPU baseline
 
@@ -183,8 +193,8 @@ python -m resmlp.cpu_baseline \
 ```
 
 On the same 12-core Ryzen AI host the peak CPU throughput is about
-`0.98M samples/s` (NumPy, `B=256`), so the NPU path is roughly `14×` faster at
-its best operating point and `17×` faster at `B=8`.
+`1.53M samples/s` (PyTorch, `B=4096`), so the NPU path is roughly `11×` faster
+at `B=64` and `~20×` at `B=128`, `stream_depth=64`.
 
 ## Historical material
 

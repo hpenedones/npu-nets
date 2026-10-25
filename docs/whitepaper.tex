@@ -40,58 +40,41 @@
 \end{center}
 
 \begin{abstract}
-We study a deliberately narrow question: which neural-network shape best
-matches the AMD XDNA~2 neural processing unit (NPU) for high-throughput,
-low-latency inference on dense collider-style features? We answer it with a
-forward-only residual multilayer perceptron (MLP) whose input projection, 30
-residual blocks, and classifier head stream across the 32 compute tiles of the
-Strix Point array. On the public HIGGS benchmark, this fully on-array
-$H=32$, $L=30$ pipeline reaches 77.31\% test accuracy and sustains 14.08M
-samples/s wall-clock at batch size 64 on the fixed 500k-example test split. On
-the same machine and the same model, a 12-core CPU baseline peaks at
-0.98M samples/s, so the on-array
-path is about $14\times$ faster. The contribution is a measured co-designed
-operating regime on consumer hardware, not a production trigger deployment, a
-state-of-the-art HIGGS accuracy result, or an energy-efficiency study.
+This paper asks a practical question: can a small neural network use all 32
+compute tiles of an AMD XDNA~2 NPU without sending model operations back to the
+CPU? We map a HIGGS classifier onto the array as one input projection, 30
+residual blocks, and one output projection. Every learned layer runs on the
+NPU. The current exporter also folds feature standardization into the input
+projection, allowing newly trained checkpoints to accept raw features. The
+measured HIGGS result is 77.21\% NPU test accuracy and 16.5M samples/s at batch
+size 64 (about $11\times$ the best same-machine CPU result and $\sim\!3\times$ an
+eager bf16 PyTorch run on the integrated GPU), rising to roughly 30--35M
+samples/s with a larger streaming batch. This is not a
+production trigger deployment, a state-of-the-art accuracy claim, or an
+energy study.
 \end{abstract}
 
 \section{Introduction}
 
-Modern neural processing units (NPUs) become most interesting when they stop
-being treated as ``small GPUs'' and start being programmed as spatial dataflow
-machines. Instead of launching one large shared-memory kernel, the programmer
-assigns a small local job to one tile, hands the activations to the next tile,
-and repeats until the full network has been traversed. On AMD XDNA~2, the
-programmer sees a two-dimensional array of compute tiles, each with local
-static random-access memory (SRAM), a very-long-instruction-word (VLIW) plus
-single-instruction-multiple-data (SIMD) core, a matrix-multiply unit, and
-explicit routing. The question is therefore not only which model is accurate,
-but which model maps cleanly to many small memories connected by streams.
+An NPU is an array of small compute tiles, not a smaller GPU. Each tile has
+local memory and passes activations to its neighbors, so a model must fit both
+the compute units and the data paths. This paper uses that design directly:
+one tile runs the input projection, 30 tiles run residual blocks, and one tile
+runs the classifier. The 32 tiles form a single streaming pipeline.
 
-The focus here is deliberately narrow: one residual MLP for HIGGS, with one
-residual matrix per tile and a forward-only spatial-streaming deployment on the
-NPU. The aim is not to survey every model family or every use of XDNA~2, but to
-isolate one design that can be understood end to end on an off-the-shelf mini
-PC that costs roughly US\$1000.
+The task is binary classification on HIGGS, a public dataset of 28 features
+per collider event and roughly 11 million examples
+\cite{baldi-higgs,uci-higgs}. It is a useful test because it is large, dense,
+and similar in shape to event-selection workloads. CMS Level-1 trigger
+requirements motivate interest in high throughput and low latency
+\cite{cms-phase2-l1}, but this experiment measures throughput on a consumer
+system; it does not establish suitability for a production trigger.
 
-HIGGS is a natural benchmark for this study. It is a dense 28-feature binary
-classification task derived from collider events, introduced by Baldi,
-Sadowski, and Whiteson as a large-scale signal-versus-background benchmark with
-roughly 11 million examples \cite{baldi-higgs,uci-higgs}. That makes a residual
-MLP structurally plausible before any hardware argument is made. It also makes
-the throughput story easier to defend. For example, the Compact Muon Solenoid
-(CMS) Phase-2 Level-1 trigger must inspect detector data at the 40~MHz
-bunch-crossing rate, produce decisions with a latency budget of about
-12.5~$\mu$s, and emit accepted events at roughly 750~kHz
-\cite{cms-phase2-l1}. Those rates explain why multi-megasample-per-second
-measurements are interesting here, but they do not imply deployment
-equivalence. The point is to study the same systems regime of dense features,
-strict latency sensitivity, and pressure for very high sustained throughput.
-
-This places the paper next to three adjacent literatures. On HIGGS itself, the
-reference landscape includes the original deep-versus-classic framing, strong
-boosted-tree baselines, and newer deep tabular methods such as TabNet and NODE
-\cite{baldi-higgs,xgboost-kdd,lightgbm-nips,catboost-paper,rtdl-revisiting,grinsztajn-tabular,tabnet,node-paper}. Surveys of machine learning for particle physics provide broader context for where this task sits within the high-energy physics (HEP) community \cite{ml4hep-review}. For low-latency collider inference, substantial prior work has targeted field-programmable gate array (FPGA) trigger deployments and related co-design flows \cite{duarte-fpga,hls4ml,cms-phase2-l1}. At the accelerator level, the closest precedent is the spatial/dataflow tradition, where local SRAM and explicit movement constrain the network shape as much as raw arithmetic throughput does; purpose-built deep-neural-network accelerators and the Google tensor processing unit (TPU) family are standard examples \cite{dadiannao,eyeriss,tpu-isca17}. The claim here is narrower: given an existing benchmark, existing consumer NPU hardware, and an existing compiler/runtime stack, what is the simplest residual design that maps cleanly enough to the array to make a credible end-to-end systems case?
+The paper's central result is systems co-design, not a new network or compiler:
+a small residual MLP is shaped to occupy the XDNA~2 array and measured end to
+end on real hardware. HIGGS classifiers, tabular-learning models, FPGA trigger
+systems, and spatial accelerators provide context
+\cite{baldi-higgs,xgboost-kdd,lightgbm-nips,catboost-paper,rtdl-revisiting,grinsztajn-tabular,tabnet,node-paper,duarte-fpga,hls4ml,dadiannao,eyeriss,tpu-isca17}.
 
 \section{The hardware model we program against}
 
@@ -132,11 +115,12 @@ memories and explicit data movement.}
 
 These constraints shape the model directly. The hidden body is kept square so
 that each tile stores one $H \times H$ residual weight matrix. Widths are kept
-as multiples of 8 to match the AIE matrix-multiply (MMUL) datapath. The retained deployment
-places the entire inference path on the array: the first tile runs a padded
-$32 \rightarrow H$ embed, the next 30 tiles run the residual body, and the last
-tile runs a padded $H \rightarrow 8$ head, leaving only small pad/strip
-operations on the host.
+as multiples of 8 to match the AIE matrix-multiply (MMUL) datapath. The retained deployment places the entire learned inference path on the array:
+the first tile runs a padded $32 \rightarrow H$ embed, the next 30 tiles run
+the residual body, and the last tile runs a padded $H \rightarrow 8$ head.
+Current checkpoints also fold training-set feature standardization into the
+embed weights and bias, so the host can send raw features after padding and
+packing. Older checkpoints continue to expect standardized features.
 
 \section{A residual network that matches the array}
 
@@ -168,9 +152,11 @@ after the full pipeline has completed. In the retained deployment path:
   \item the last tile runs a padded $H \rightarrow 8$ classifier head whose
         first two output columns carry the HIGGS binary logits.
 \end{itemize}
-With $H=32$ this fills the full 32-tile array. The host only pads the 28-wide
-input to 32, moves the stacked batch across the shim, and later strips the two
-useful output columns; all matrix multiplies run on the NPU.
+With $H=32$ this fills the full 32-tile array. For new checkpoints, the
+exporter folds training-set standardization into the embed projection. The
+host then only pads raw 28-feature inputs to 32, packs and transfers the batch,
+and strips the two useful output columns; all learned operations run on the
+NPU.
 Figure~\ref{fig:model-hardware-mapping} makes that deployment contract
 concrete.
 
@@ -280,16 +266,19 @@ in the cited result, the count is marked as not directly comparable.}
 \toprule
 Model & Test acc. & ROC AUC & PR AUC & Log loss \\
 \midrule
-$H=32$, $L=30$ full-NPU & 77.31\% & 0.8578 & 0.8700 & 0.4654 \\
+$H=32$, $L=30$ (20 epochs) & 77.27\% & 0.8575 & 0.8696 & 0.4659 \\
+$H=64$, $L=30$ (10 epochs) & 77.70\% & 0.8624 & 0.8744 & 0.4587 \\
 \bottomrule
 \end{tabular}
-\caption{Full-data HIGGS results for the best same-architecture $H=32$, $L=30$
-checkpoint on the public \code{jxie/higgs} mirror, evaluated on the fixed
-500k-example test split.}
+\caption{Full-data HIGGS results (fp32 GPU evaluation) for two checkpoints trained on
+the local AMD GPU with train-only standardization, on the public
+\code{jxie/higgs} mirror, evaluated on the fixed 500k-example test split. On
+the NPU in bf16 the $H=32$ checkpoint scores 77.21\% and the $H=64$ checkpoint
+77.70\%.}
 \label{tab:higgs-full-results}
 \end{table}
 
-The best same-architecture checkpoint reaches 0.858 ROC AUC on the
+The $H=32$ checkpoint reaches 0.857 ROC AUC on the
 500k-example test split.
 That is not a claim of state-of-the-art HIGGS accuracy, but it is comfortably
 inside the credible range for modern tabular baselines and well above the
@@ -305,6 +294,9 @@ embed + 30 residual + head stages on the array, the return DMA, and the host
 strip of the two valid output columns. The kernel column is measured separately
 with an isolated dispatch+wait calibration on the same compiled bitstream, so
 the ratio quantifies how much of the pure-kernel ceiling survives end to end.
+All rows use the raw-input export: standardization is folded into the embed,
+so the host sends raw features. Wall throughput varies by a few percent from run
+to run; the larger-batch rows vary more because the host becomes the limit.
 
 \begin{table}[t]
 \centering
@@ -313,14 +305,17 @@ the ratio quantifies how much of the pure-kernel ceiling survives end to end.
 \toprule
 Configuration & Batch size & Wall throughput & Kernel throughput & Wall/kernel \\
 \midrule
-$H=32$, $L=30$ full-NPU & $B=8$  & 2.44M samples/s & 2.48M samples/s & 99\% \\
-$H=32$, $L=30$ full-NPU & $B=64$ & 14.08M samples/s & 14.16M samples/s & 99.6\% \\
+$H=32$, $L=30$, depth 32 & $B=8$  & 3.15M samples/s & 3.13M samples/s & 100\% \\
+$H=32$, $L=30$, depth 32 & $B=64$ & 16.5M samples/s & 16.9M samples/s & 98\% \\
+$H=32$, $L=30$, depth 64 & $B=128$ & 30--35M samples/s & 39.7M samples/s & 76--89\% \\
+$H=64$, $L=30$, depth 64 & $B=128$ & 16.5M samples/s & 17.0M samples/s & 97\% \\
 \bottomrule
 \end{tabular}
-\caption{Repeated-sample throughput of the retained fully on-array
-$H=32$, $L=30$ pipeline. The same compiled bitstream scales from 2.44M to
-14.08M samples/s as the streaming batch grows from 8 to 64, and the wall path
-stays within 1\% of the isolated-kernel calibration at both operating points.}
+\caption{Repeated-sample throughput of the fully on-array $L=30$ pipeline
+(stream depth is the number of batches per dispatch). The same bitstream scales
+from 3.15M to 16.5M samples/s as $B$ grows from 8 to 64. At $B=128$ the host
+packing, not the array, becomes the limit. Stream depths above 64 failed to
+compile in our toolchain.}
 \label{tab:higgs-throughput}
 \end{table}
 
@@ -337,7 +332,7 @@ optimization path.
 \toprule
 Reference & Hardware & Model architecture & Samples/s & Latency & Price estimate (USD) \\
 \midrule
-This work & AMD Ryzen AI 9 HX 370 mini PC & full $H=32$, $L=30$ residual MLP on HIGGS & 14.08M & --- & \(\sim\$1{,}000\) \\
+This work & AMD Ryzen AI 9 HX 370 mini PC & full $H=32$, $L=30$ residual MLP on HIGGS & 16.5M--35M & --- & \(\sim\$1{,}000\) \\
 Duarte et al.~\cite{duarte-fpga} & Xilinx KU115 FPGA board & small fully connected trigger network & 13M & 75 ns & \(\sim\$13{,}000\) \\
 Duarte et al.~\cite{duarte-fpga} & Intel Arria 10 GX1150 FPGA board & same benchmark network & 11M & 74 ns & \(\sim\$10{,}000\) \\
 Duarte et al.~\cite{duarte-fpga} & Xilinx ZC706 FPGA board & same benchmark network & 17M & 57 ns & \(\sim\$3{,}500\) \\
@@ -348,7 +343,7 @@ CMS Phase-2 trigger context~\cite{cms-phase2-l1} & CMS Level-1 trigger system & 
 context. These rows are not directly comparable: the models, precision, and
 deployment objectives differ, and the FPGA papers emphasize latency-first
 streaming trigger deployments rather than large-batch wall throughput. The
-table is included only to situate the 14.08M-samples/s result in the broader
+table is included only to situate the 16.5M-samples/s result in the broader
 real-time inference literature. Price estimates are rough 2026 system or
 development-board costs, included only to give order-of-magnitude context.}
 \label{tab:related-throughput}
@@ -405,12 +400,11 @@ work for multi-threaded BLAS kernels. Second, the decomposed NumPy path is
 faster than PyTorch at small-to-mid batches but degrades at $B=1024$, where
 cache pressure from the $L=30$ residual chain outweighs the parallelism gain.
 
-Most relevant to the NPU comparison: at the NPU's native streaming batch size
-of $B=8$, the CPU reaches only 147k samples/s at best, while the on-array
-pipeline sustains 2.44M samples/s---a $\sim\!17\times$ factor in the NPU's
-favor. At each side's best operating point, the CPU tops out at 976k
-samples/s while the NPU scales to 14.08M samples/s at $B=64$---a
-$\sim\!14\times$ factor, on the identical model. Within the same commodity
+Most relevant to the NPU comparison: at each side's best operating point, the
+CPU tops out at 1.53M samples/s (PyTorch, $B=4096$) while the NPU reaches
+16.5M samples/s at $B=64$ and 30--35M at $B=128$ with deeper streaming---roughly
+$11\times$ and $20\times$ on the identical model. An eager bf16 PyTorch run on
+the integrated Radeon GPU reaches about 6M samples/s. Within the same commodity
 chip, pushing the entire residual pipeline onto the on-die array therefore
 yields more than an order-of-magnitude throughput advantage over the 12 host
 cores.
@@ -429,15 +423,15 @@ The claim is deliberately narrow but defensible.
         directly: one embed + 30 $H \times H$ residual + one head linear, each
         on its own compute tile, with streamed activations, explicit routing,
         and checkpoint-specific resident weights.
-  \item That design delivers 14.08M~samples/s wall-clock at $B=64$ on a real
-        collider-style dense benchmark using consumer hardware, while reaching
-        99.6\% of the isolated kernel-throughput ceiling.
+  \item That design delivers 16.5M~samples/s wall-clock at $B=64$ (30--35M at $B=128$)
+        on a real collider-style dense benchmark using consumer hardware,
+        reaching 98\% of the isolated kernel-throughput ceiling at $B=64$.
   \item On the same machine and the identical model, the 12-core CPU peaks at
-        0.98M~samples/s, so moving the full pipeline onto the on-die array
-        yields roughly a $14\times$ throughput advantage without any change in
+        1.53M~samples/s, so moving the full pipeline onto the on-die array
+        yields roughly an $11$--$20\times$ throughput advantage without any change in
         compute substrate.
-  \item The same design reaches 77.31\% test accuracy and 0.858 ROC AUC on the
-        fixed 500k-example test split, enough to place it near strong modern
+  \item The same design reaches 77.2\% test accuracy and 0.857 ROC AUC on the
+        fixed 500k-example test split ($H=64$: 77.7\%, 0.862), enough to place it near strong modern
         tabular baselines rather than leaving accuracy as a loose end.
 \end{itemize}
 
@@ -454,8 +448,8 @@ The main result is simple: a network designed for spatial compute on AMD
 XDNA~2 can deliver unusually high throughput on real dense-event
 classification while remaining small enough to understand and validate end to
 end. The retained model is a fully on-array $H=32$, $L=30$ residual MLP that
-sustains 14.08M~samples/s at $B=64$, stays within 1\% of its own kernel
-ceiling, and reaches a credible 77.31\% test accuracy.
+sustains 16.5M~samples/s at $B=64$, stays within 2\% of its own kernel
+ceiling, and reaches a credible 77.2\% test accuracy.
 
 The next steps are correspondingly focused. The most direct modeling lever is
 to push the on-array model harder on accuracy: longer training schedules,
@@ -527,7 +521,7 @@ the main text.}
 \section{The path to 14M samples/s}
 \label{app:path-to-14M}
 
-The 14.08M samples/s result in Section~5.2 is the output of a short sequence
+The 14M-class result in Section~5.2 is the output of a short sequence
 of host-side and graph-side changes, not of a single compilation. We record
 them here so that a reader interested in reproducing or extending the
 measurement can see which ingredients mattered.
@@ -575,16 +569,17 @@ head. Moving them on-array required shrinking the residual body from 32 to 30
 layers so that one tile could host each of the new linear stages. The embed and
 head are implemented by a single shared \code{matmul\_bias.cc} kernel compiled
 twice with different $(K, N)$ defines, producing two per-stage archives, and
-wired into the same snake as the residual body. Because the array now runs the
-entire forward pass, host work collapses to zero-padding the 28-wide input to
-32 and stripping the two valid columns out of the 8-wide head output.
+wired into the same snake as the residual body. The checkpoint exporter folds
+the training-set normalization into the embed weights and bias. The host then
+only pads raw 28-feature inputs to 32, transfers the batch, and strips the two
+valid columns from the 8-wide head output.
 
 \paragraph{Scale the streaming batch.} With the full pipeline on-array, the
 remaining lever is arithmetic intensity. Going from $B=8$ to $B=64$ packs
 $8\times$ more work into each kernel invocation at identical host overhead and
 still fits in the $\sim\!64$~KB tile SRAM budget at $H=32$. This is the change
-that turns the 2.44M samples/s figure into 14.08M samples/s, because at $B=8$
-the retained pipeline is already within 1\% of kernel-limited and the only way
+that turns the 3.15M samples/s figure into 16.5M samples/s, because at $B=8$
+the retained pipeline is already kernel-limited and the only way
 to go faster is to move the kernel-time ceiling itself.
 
 None of these steps change the deployed graph shape. They change the artifact

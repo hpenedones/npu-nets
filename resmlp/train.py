@@ -21,6 +21,7 @@ from resmlp.data_utils import (
     SUPPORTED_TRAIN_AUGS,
     get_dataset_config,
     get_dataset_dataloaders,
+    get_input_normalization,
     resolve_dataset_name,
 )
 from resmlp.model import ResMLP
@@ -201,7 +202,18 @@ def build_scheduler(args, optimizer):
     raise AssertionError(f"Unhandled scheduler: {args.scheduler}")
 
 
-def build_checkpoint(args, epoch, model, optimizer, scheduler, eval_name, eval_metrics, *, ema_model=None):
+def build_checkpoint(
+    args,
+    epoch,
+    model,
+    optimizer,
+    scheduler,
+    eval_name,
+    eval_metrics,
+    *,
+    ema_model=None,
+    input_normalization=None,
+):
     eval_model = ema_model if ema_model is not None else model
     checkpoint = {
         "epoch": epoch,
@@ -235,6 +247,10 @@ def build_checkpoint(args, epoch, model, optimizer, scheduler, eval_name, eval_m
     }
     if ema_model is not None:
         checkpoint["train_model"] = model.state_dict()
+    if input_normalization is not None:
+        input_mean, input_std = input_normalization
+        checkpoint["input_mean"] = input_mean.detach().cpu()
+        checkpoint["input_std"] = input_std.detach().cpu()
     prefix = f"{eval_name}_"
     checkpoint[f"{prefix}loss"] = eval_metrics["loss"]
     checkpoint[f"{prefix}acc"] = eval_metrics["accuracy"]
@@ -392,6 +408,7 @@ def main(argv=None):
         eval_num_workers=args.eval_num_workers,
         pin_memory=(device == "cuda"),
     )
+    input_normalization = get_input_normalization(train_loader.dataset)
     eval_loader = val_loader if val_loader is not None else test_loader
     eval_name = "val" if val_loader is not None else "test"
     print(f"Data split ({dataset_name}): train={len(train_loader.dataset):,}, {eval_name}={len(eval_loader.dataset):,}")
@@ -443,6 +460,7 @@ def main(argv=None):
             eval_name,
             eval_metrics,
             ema_model=ema.module if ema is not None else None,
+            input_normalization=input_normalization,
         )
         if selection_score > best_eval_score:
             best_eval_score = selection_score

@@ -23,7 +23,13 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from resmlp.data_utils import DEFAULT_SPLIT_SEED, DEFAULT_VAL_SIZE, load_datasets, split_train_val
+from resmlp.data_utils import (
+    DEFAULT_SPLIT_SEED,
+    DEFAULT_VAL_SIZE,
+    get_input_normalization,
+    load_datasets,
+    split_train_val,
+)
 from resmlp.model import ResMLP
 from resmlp.train import (
     ModelEma,
@@ -176,6 +182,7 @@ def sample_params(trial, args):
 def objective_factory(args, train_ds, val_ds, test_ds, device, save_root):
     pin_memory = device == "cuda"
     input_dim = train_ds.dataset.features.shape[1] if hasattr(train_ds, "dataset") else 28
+    input_normalization = get_input_normalization(train_ds)
 
     def objective(trial):
         params = sample_params(trial, args)
@@ -316,6 +323,7 @@ def objective_factory(args, train_ds, val_ds, test_ds, device, save_root):
                         "val",
                         val_metrics,
                         ema_model=ema.module if ema is not None else None,
+                        input_normalization=input_normalization,
                     )
                     if val_score > best_val_score:
                         best_val_score = val_score
