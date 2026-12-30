@@ -56,13 +56,13 @@
 \begin{document}
 \begin{tikzpicture}[line cap=round, line join=round]
   \node[basebox, minimum width=2.0cm] (input) at (1.25, 6.9) {HIGGS features\\\textbf{28 floats}};
-  \node[cpubox, minimum width=2.45cm] (pad) at (3.9, 6.9) {Host shim\\pad $28 \rightarrow 32$};
+  \node[cpubox, minimum width=2.45cm] (pad) at (3.9, 6.9) {Host\\$28 \rightarrow 32$ uint8};
   \node[bodybox, minimum width=1.55cm] (embed) at (6.35, 6.9) {Embed\\Tile 1};
-  \node[bodybox, minimum width=1.55cm] (b1) at (8.55, 6.9) {Residual 1\\Tile 2};
+  \node[bodybox, minimum width=1.55cm] (b1) at (8.55, 6.9) {Layer 1\\Tile 2};
   \node[font=\Large, text=textgray] (dots) at (10.45, 6.9) {$\cdots$};
-  \node[bodybox, minimum width=1.75cm] (bl) at (12.35, 6.9) {Residual 30\\Tile 31};
+  \node[bodybox, minimum width=1.75cm] (bl) at (12.35, 6.9) {Layer 30\\Tile 31};
   \node[bodybox, minimum width=1.55cm] (headnpu) at (14.35, 6.9) {Head\\Tile 32};
-  \node[cpubox, minimum width=2.25cm] (strip) at (17.0, 6.9) {Host shim\\strip $8 \rightarrow 2$};
+  \node[cpubox, minimum width=2.25cm] (strip) at (17.0, 6.9) {Host\\read 1 score};
   \node[basebox, minimum width=1.9cm] (output) at (19.25, 6.9) {Signal /\\background};
 
   \draw[->, thick, shorten <=1pt, shorten >=1pt] (input.east) -- (pad.west);
@@ -75,9 +75,9 @@
   \draw[->, thick, shorten <=1pt, shorten >=1pt] (strip.east) -- (output.west);
 
   \node[framebox, fit=(embed)(b1)(dots)(bl)(headnpu), inner xsep=0.42cm, inner ysep=0.42cm,
-        label={[font=\normalsize\bfseries]above:AMD XDNA2 full-inference conveyor belt}] (bodygroup) {};
+        label={[font=\normalsize\bfseries]above:AMD XDNA2: one matrix product per tile}] (bodygroup) {};
   \node[note, anchor=north] at ($(bodygroup.south)+(0,-0.16)$)
-    {embed, residual body, and classifier head all stream tile-to-tile in snake order};
+    {activations stream from tile to tile in snake order};
 
   \foreach \col in {0,...,7} {
     \pgfmathtruncatemacro{\colnum}{\col + 1}
@@ -130,16 +130,16 @@
   \draw[decorate, decoration={brace, mirror, amplitude=7pt}, black!55]
     ($(tile-0-3.south west)+(-0.05,-0.34)$) --
     ($(tile-7-3.south east)+(0.05,-0.34)$)
-    node[midway, below=9pt, align=center, font=\scriptsize] {\textbf{Retained deployment}\\Tile 1 embed, tiles 2--31 residual body, tile 32 head};
+    node[midway, below=9pt, align=center, font=\scriptsize] {Tile 1 embed, tiles 2--31 hidden layers, tile 32 head};
 
   \node[notesbox, anchor=west] at ($(arraygroup.east)+(0.55,-0.02)$) {
-    \textbf{Retained paper-path rules}\\
-    $\bullet$ all matrix multiplies now run on the NPU\\
-    $\bullet$ tile 1 stores the padded $28 \rightarrow 32$ embed\\
-    $\bullet$ tiles 2--31 store the 30 square residual matrices\\
-    $\bullet$ tile 32 stores the padded $32 \rightarrow 8$ head\\
-    $\bullet$ widths and batch sizes stay in multiples of 8\\
-    $\bullet$ host work is reduced to pad / launch / strip
+    \textbf{What each tile does}\\
+    $\bullet$ tile 1: $32 \rightarrow 128$ (28 features + 4 constants)\\
+    $\bullet$ tiles 2--31: 30 different $128 \times 128$ int8 matrices\\
+    $\bullet$ tile 32: $128 \rightarrow 8$, one column used\\
+    $\bullet$ uint8 activations; saturating at 0 is the ReLU\\
+    $\bullet$ the skip is a 127 diagonal in each matrix\\
+    $\bullet$ 64 events per batch, two buffers per link
   };
 \end{tikzpicture}
 \end{document}

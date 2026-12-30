@@ -23,18 +23,21 @@ was 1.33-1.40 GHz in those runs, and the advertised 50 TOPS needs about 1.53 GHz
 
 ## Trained on HIGGS
 
-| 500,000-event test set, scored on the NPU | |
-|---|---:|
-| Accuracy | 78.17% |
-| ROC AUC | 0.8673 |
-| TOPS, three runs | 44.0-46.1 |
-| Events/s during dispatch, three runs | 44.3-46.4M |
+Accuracy on the 500,000-event test set, scored on the NPU, is 78.17% with ROC
+AUC 0.8673. Every NPU output equals the integer reference. One seed, 15 epochs,
+about 20 minutes on a Radeon 890M; weights chosen on 100k validation events.
 
-Every NPU output equals the integer reference. One seed, 15 epochs, about 20
-minutes on a Radeon 890M; the weights were chosen on 100k validation events.
-Speed is the median dispatch time for 262,144 events. It excludes feature
-quantization and host copies, and the second of the two dispatches is partly
-padding. Dispatch times vary with the clock from run to run.
+| Events per dispatch | Dispatch | NPU events/s | With host | TOPS, five runs |
+|---:|---:|---:|---:|---:|
+| 4,096 | 0.20 ms | 20.6M | 16.2M | 20.4-20.7 |
+| 16,384 | 0.42 ms | 39.3M | 24.6M | 38.5-39.1 |
+| 65,536 | 1.47 ms | 44.5M | 19.8M | 41.2-47.8 |
+| 262,144 | 5.9 ms | 44.8M | 25.3M | 44.1-45.7 |
+
+"With host" goes from uint8 rows to scores and excludes feature quantization.
+The last dispatch of each pass is padded. Same weights elsewhere on this machine
+(`baseline.py`, best batch size): CPU INT8 3.0M, CPU float32 0.49M, GPU float16
+2.3M events/s.
 
 Training is sensitive to the learning rate of the hidden layers: 0.02 collapsed
 to a constant output, and 0.004 without weight decay became unstable after a few
@@ -43,6 +46,8 @@ epochs. The defaults (0.002, decay 1) were stable.
     HSA_OVERRIDE_GFX_VERSION=11.0.0 python -m benchmarks.pure.train \
         --out build/pure/trained --epochs 15
     bash benchmarks/pure/run.sh both higgs 4096
+    HSA_OVERRIDE_GFX_VERSION=11.0.0 python -m benchmarks.pure.baseline \
+        build/pure/trained/weights.npz
 
 ## Synthetic benchmarks
 

@@ -6,6 +6,11 @@ matrix per compute tile, stream activations across the array as a conveyor
 belt, and evaluate the design on the HIGGS benchmark, where both throughput and
 latency matter.
 
+The current network goes one step further: every layer is a single INT8 matrix
+product with a hand-scheduled kernel, and it uses about 45 of the NPU's
+advertised 50 TOPS. It lives in [`benchmarks/pure`](benchmarks/pure/README.md).
+The rest of this README covers the first, smaller bf16 design in `resmlp`.
+
 The codebase is intentionally narrow. It keeps only the pieces needed to
 support that story:
 
@@ -19,16 +24,20 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 
 ## Headline results
 
-| Result | Value |
-| --- | --- |
-| Throughput | `H=32, L=30`, full-NPU, **16.5M samples/s** wall-clock at `B=64` (**3.15M** at `B=8`) |
-| Accuracy | `H=32, L=30`, **77.21%** NPU test acc. (500k samples), **0.8574** val ROC AUC |
-| Larger dispatch | `B=128`, 64 batches per dispatch (`--stream-depth 64`): **30–35M samples/s** (kernel ceiling 39.7M; host packing limits) |
-| Wider model | `H=64, L=30`: **77.70%** test acc., 16.5M samples/s |
-| CPU / GPU baselines (same host) | CPU **1.53M** samples/s peak (PyTorch, `B=4096`); eager bf16 PyTorch on the iGPU ~6M |
-| Validated NPU platform | AMD Ryzen AI 9 HX 370 / XDNA 2 |
+| | First design (`H=32, L=30`, bf16) | Matrix-only network (INT8, width 128) |
+| --- | ---: | ---: |
+| Weights | 32k | 496k |
+| NPU test accuracy (500k events) | 77.21% | **78.17%** |
+| Events/s with host work | 16.5M (30-35M with larger dispatches) | **25M** |
+| Events/s, NPU dispatch only | 16.9M (39.7M with larger dispatches) | **45M** |
+| Share of the advertised 50 TOPS | about 1 TOPS at 16.9M events/s | **about 45 TOPS** |
+| Best CPU / iGPU on the same network | 1.53M / ~6M | 3.0M / 2.3M |
 
-## Direct mapping from network to hardware
+Matrix-only figures use 262,144 events per dispatch; 16,384 events already reach
+39 TOPS. A wider first design (`H=64`) reaches 77.70%. Validated on an AMD Ryzen
+AI 9 HX 370 (XDNA 2).
+
+## Direct mapping from network to hardware (first design)
 
 The logical deployment path is:
 
@@ -61,7 +70,7 @@ A few design rules follow directly from the hardware:
   the NPU receives raw features and runs every learned operation on-array
 - the full 32-tile array is used end-to-end; there is no CPU embed or CPU head
   or CPU normalization on the inference hot path
-- the current leader is `H=32, L=30`, which reaches about `16.5M` samples/s at
+- `H=32, L=30` reaches about `16.5M` samples/s at
   `B=64`
 
 Checkpoints created by the current training code include the normalization
@@ -134,7 +143,7 @@ an editable `IRON` checkout. The tested combination is `mlir-aie==1.2.1` with
 IRON at commit `897d04e`; `mlir-aie` 1.3.x removed APIs this code imports and
 hangs compilation.
 
-## Reproducing the paper path
+## Reproducing the first design
 
 ### 1. Prepare the full HIGGS cache
 

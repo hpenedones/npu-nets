@@ -193,7 +193,7 @@ def run_higgs(batches, trials=8):
     ref = np.concatenate([integer_forward(c, weights) for c in np.array_split(x, 64)])
     chunks = [(blocks(c.reshape(batches, B, INPUTS)), blocks(r.reshape(batches, B, 8)).ravel())
               for c, r in zip(x.reshape(-1, size, INPUTS), ref.reshape(-1, size, 8))]
-    times = []
+    times, wall = [], []
     with dispatch(size * INPUTS, size * 16) as run:
         for t in range(trials + 1):
             scores = []
@@ -204,10 +204,18 @@ def run_higgs(batches, trials=8):
                 scores.append(got.reshape(-1, 8, 8)[:, :, 0].ravel())
                 if t:
                     times.append(us)
+        for t in range(trials + 1):  # uint8 host rows in, scores out
+            t0 = perf_counter_ns()
+            for c in x.reshape(-1, size, INPUTS):
+                got, _ = run(blocks(c.reshape(batches, B, INPUTS)))
+                got.view(np.int16).reshape(-1, 8, 8)[:, :, 0].copy()
+            if t:
+                wall.append((perf_counter_ns() - t0) / 1000)
     scores = np.concatenate(scores)[:n]
     macs = size * sum(w.size for w in weights.values())
     return summary(times, macs, mode="higgs", batches=batches, n_test=n,
                    launch_Mev_s=round(size / np.median(times), 2),
+                   host_Mev_s=round(len(x) / np.median(wall), 2),
                    npu_accuracy=round(float(((scores > 0) == truth).mean()), 5),
                    npu_auc=round(float(roc_auc_score(truth, scores)), 5))
 
