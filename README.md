@@ -25,6 +25,7 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 | Accuracy | `H=32, L=30`, **77.21%** NPU test acc. (500k samples), **0.8574** val ROC AUC |
 | Larger dispatch | `B=128`, 64 batches per dispatch (`--stream-depth 64`): **30–35M samples/s** (kernel ceiling 39.7M; host packing limits) |
 | Wider model | `H=64, L=30`: **77.70%** test acc., 16.5M samples/s |
+| Split layers (`--tiles-per-layer k`) | each layer spans `k` tiles (each computes `H/k` output columns; memtile join concatenates). `H=128, L=15, k=2`: 78.18% test acc., ~6.5M samples/s, ~3.1 TFLOPS; `H=128, L=7, k=4`: 77.90% test acc., ~10.7M samples/s, ~2.6 TFLOPS |
 | CPU / GPU baselines (same host) | CPU **1.53M** samples/s peak (PyTorch, `B=4096`); eager bf16 PyTorch on the iGPU ~6M |
 | Validated NPU platform | AMD Ryzen AI 9 HX 370 / XDNA 2 |
 

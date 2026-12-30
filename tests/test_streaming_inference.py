@@ -75,10 +75,12 @@ def compare(name, ref, got, rtol, atol):
     return pct > 95
 
 
-def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_classes=2, scale=0.01):
+def run_full_pipeline_test(
+    H=32, B=8, cols=2, stream_depth=1, k=1, input_dim=28, num_classes=2, scale=0.01
+):
     rng = np.random.default_rng(123)
     num_tiles = cols * ROWS_PER_COL
-    num_residual_tiles = num_tiles - 2
+    num_layers = (num_tiles - 2) // k
     padded_input_dim = 32
     padded_output_dim = 8
 
@@ -100,7 +102,7 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
 
     residual_weights = [
         (rng.standard_normal((H, H)).astype(np.float32) * scale).astype(bfloat16)
-        for _ in range(num_residual_tiles)
+        for _ in range(num_layers)
     ]
 
     head_weight = np.zeros((H, padded_output_dim), dtype=np.float32)
@@ -151,7 +153,11 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
     ]
 
     packed_residual_weights = np.stack(
-        [np.asarray(to_tiled(w), dtype=bfloat16) for w in residual_weights]
+        [
+            np.asarray(to_tiled(w[:, j * (H // k) : (j + 1) * (H // k)]), dtype=bfloat16)
+            for w in residual_weights
+            for j in range(k)
+        ]
     )
     packed_embed_weight = np.asarray(to_tiled(folded_embed_weight), dtype=bfloat16)
     packed_embed_bias = np.asarray(
@@ -171,6 +177,7 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
         B=B,
         num_cols=cols,
         stream_depth=stream_depth,
+        tiles_per_layer=k,
         context=ctx,
         input_dim=input_dim,
         output_dim=num_classes,
@@ -221,12 +228,17 @@ def test_full_pipeline_streaming_inference_smoke():
     assert run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, scale=0.01)
 
 
+def test_split_layers_streaming_inference_smoke():
+    assert run_full_pipeline_test(H=64, B=8, cols=2, stream_depth=1, k=2, scale=0.01)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Test resident full-NPU streaming inference")
     parser.add_argument("--H", type=int, default=32)
     parser.add_argument("--B", type=int, default=8)
     parser.add_argument("--cols", type=int, default=2)
     parser.add_argument("--stream-depth", type=int, default=1)
+    parser.add_argument("--tiles-per-layer", type=int, default=1)
     parser.add_argument("--scale", type=float, default=0.01)
     args = parser.parse_args()
 
@@ -239,6 +251,7 @@ def main():
         B=args.B,
         cols=args.cols,
         stream_depth=args.stream_depth,
+        k=args.tiles_per_layer,
         scale=args.scale,
     )
     print(f"\n{'═' * 50}")

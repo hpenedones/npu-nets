@@ -36,6 +36,7 @@ class StreamingResMLP(AIEOperatorBase):
         B=8,
         num_cols=8,
         stream_depth=32,
+        tiles_per_layer=1,
         context=None,
         input_dim=None,
         output_dim=None,
@@ -49,6 +50,7 @@ class StreamingResMLP(AIEOperatorBase):
         self.num_cols = num_cols
         self.num_tiles = num_cols * ROWS_PER_COL
         self.stream_depth = stream_depth
+        self.tiles_per_layer = tiles_per_layer
         self._insts_synced = False
 
         if input_dim is None or output_dim is None:
@@ -59,13 +61,19 @@ class StreamingResMLP(AIEOperatorBase):
         self.output_dim_device = round_up_to_tile_multiple(self.actual_output_dim)
 
         packed_weights_by_tile = np.asarray(packed_weights_by_tile)
-        expected_residual_tiles = self.num_tiles - 2
-        expected_residual_shape = (expected_residual_tiles, H * H)
-        if packed_weights_by_tile.shape != expected_residual_shape:
+        if H % (tiles_per_layer * 8) != 0:
+            raise ValueError(f"H={H} must split into {tiles_per_layer} slices of whole 8-wide blocks")
+        residual_tiles, tile_elems = packed_weights_by_tile.shape
+        if (
+            tile_elems != H * H // tiles_per_layer
+            or residual_tiles % tiles_per_layer != 0
+            or residual_tiles > self.num_tiles - 2
+        ):
             raise ValueError(
-                f"Expected packed_weights_by_tile shape {expected_residual_shape}, "
-                f"got {packed_weights_by_tile.shape}"
+                f"Expected packed_weights_by_tile shape (num_layers * {tiles_per_layer} <= "
+                f"{self.num_tiles - 2}, {H * H // tiles_per_layer}), got {packed_weights_by_tile.shape}"
             )
+        self.num_layers = residual_tiles // tiles_per_layer
         self.packed_weights_by_tile = packed_weights_by_tile
 
         self.packed_embed_weight = self._validated_array(
@@ -129,7 +137,7 @@ class StreamingResMLP(AIEOperatorBase):
         operator_dir = Path(__file__).parent
         project_dir = operator_dir.parent
         kernels_dir = project_dir / "aie_kernels"
-        H, B = self.H, self.B
+        H, B, k = self.H, self.B, self.tiles_per_layer
 
         residual_kernel_fp = source_fingerprint(kernels_dir / "matmul_relu_skip.cc")
         linear_kernel_fp = source_fingerprint(kernels_dir / "matmul_bias.cc")
@@ -145,12 +153,12 @@ class StreamingResMLP(AIEOperatorBase):
             self.head_bias_path,
         ]
 
-        residual_kernel_tag = f"body_b{B}_h{H}_{residual_kernel_fp}"
+        residual_kernel_tag = f"body_b{B}_h{H}_k{k}_{residual_kernel_fp}"
         residual_archive_name = f"{prefix}body_{residual_kernel_tag}.a"
         residual_kernel_flags = [
             f"-DDIM_M={B}",
             f"-DDIM_K={H}",
-            f"-DDIM_N={H}",
+            f"-DDIM_N={H // k}",
             "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
         ]
         linear_source = SourceArtifact.new(project_dir / "aie_kernels" / "matmul_bias.cc")
@@ -180,6 +188,7 @@ class StreamingResMLP(AIEOperatorBase):
                             f"-DDIM_K={self.input_dim_device}",
                             f"-DDIM_N={H}",
                             "-DMATMUL_BIAS_ENTRY_NAME=matmul_bias_embed_bf16",
+                            "-DC_COL_MAJOR",
                             "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
                         ],
                         depends=[linear_source],
@@ -196,6 +205,7 @@ class StreamingResMLP(AIEOperatorBase):
                             f"-DDIM_K={H}",
                             f"-DDIM_N={self.output_dim_device}",
                             "-DMATMUL_BIAS_ENTRY_NAME=matmul_bias_head_bf16",
+                            "-DA_COL_MAJOR",
                             "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
                         ],
                         depends=[linear_source],
@@ -209,6 +219,8 @@ class StreamingResMLP(AIEOperatorBase):
             "B": B,
             "num_cols": self.num_cols,
             "stream_depth": self.stream_depth,
+            "num_layers": self.num_layers,
+            "tiles_per_layer": k,
             "residual_archive_name": residual_archive_name,
             "residual_weights_path": str(self.residual_weights_path),
             "input_dim_device": self.input_dim_device,
@@ -225,7 +237,7 @@ class StreamingResMLP(AIEOperatorBase):
         input_tag = f"in{self.input_dim_device}_out{self.output_dim_device}"
 
         mlir_artifact = PythonGeneratedMLIRArtifact.new(
-            f"{prefix}{B}x{H}_{self.num_cols}col_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.mlir",
+            f"{prefix}{B}x{H}_{self.num_cols}col_k{k}_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.mlir",
             import_path=operator_dir / "streaming_design.py",
             callback_fn="snake_streaming_pipeline",
             callback_kwargs=callback_kwargs,
@@ -233,11 +245,11 @@ class StreamingResMLP(AIEOperatorBase):
         )
 
         xclbin_artifact = XclbinArtifact.new(
-            f"{prefix}{B}x{H}_{self.num_cols}col_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.xclbin",
+            f"{prefix}{B}x{H}_{self.num_cols}col_k{k}_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.xclbin",
             depends=[mlir_artifact, *archive_artifacts],
         )
         insts_artifact = InstsBinArtifact.new(
-            f"{prefix}{B}x{H}_{self.num_cols}col_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.bin",
+            f"{prefix}{B}x{H}_{self.num_cols}col_k{k}_s{self.stream_depth}_{input_tag}_{self.weight_tag}_{build_fp}.bin",
             depends=[mlir_artifact],
         )
         return xclbin_artifact, insts_artifact

@@ -35,6 +35,7 @@ class HiggsStreamingInferenceService:
         batch_size=8,
         num_cols=None,
         stream_depth=32,
+        tiles_per_layer=1,
     ):
         ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
         dataset = ckpt.get("dataset", "higgs")
@@ -45,7 +46,8 @@ class HiggsStreamingInferenceService:
         self.B = batch_size
         self.hidden_dim = hidden_dim if hidden_dim is not None else ckpt.get("hidden_dim", 32)
         self.num_layers = num_layers if num_layers is not None else ckpt.get("num_layers", 30)
-        required_tiles = self.num_layers + 2
+        self.tiles_per_layer = tiles_per_layer
+        required_tiles = self.num_layers * tiles_per_layer + 2
         self.num_cols = num_cols if num_cols is not None else math.ceil(required_tiles / ROWS_PER_COL)
         self.num_tiles = self.num_cols * ROWS_PER_COL
         self.stream_depth = stream_depth
@@ -78,10 +80,15 @@ class HiggsStreamingInferenceService:
             raise ValueError(f"batch_size must be divisible by 8, got {self.B}")
         if self.hidden_dim % 8 != 0:
             raise ValueError(f"hidden_dim must be divisible by 8, got {self.hidden_dim}")
-        if self.num_layers != self.num_tiles - 2:
+        if self.num_layers * tiles_per_layer + 2 > self.num_tiles:
             raise ValueError(
-                f"Checkpoint uses {self.num_layers} residual layers, but {self.num_cols} columns "
-                f"provide {self.num_tiles} tiles; expected residual layers == tiles - 2."
+                f"{self.num_layers} residual layers x {tiles_per_layer} tiles + embed + head "
+                f"do not fit in {self.num_tiles} tiles."
+            )
+        if self.hidden_dim % (tiles_per_layer * TILE_BLOCK) != 0:
+            raise ValueError(
+                f"hidden_dim must be divisible by {tiles_per_layer * TILE_BLOCK} "
+                f"(tiles_per_layer x {TILE_BLOCK})"
             )
         if self.residual_bias:
             raise ValueError("Streaming residual inference does not support residual-bias checkpoints.")
@@ -104,8 +111,14 @@ class HiggsStreamingInferenceService:
         self.model.eval()
 
         residual_weights = self.model.export_residual_weights()
+        # Tile j of a layer holds output columns [j*H/k, (j+1)*H/k) of its weight matrix.
+        slice_width = self.hidden_dim // tiles_per_layer
         self.packed_weights_by_tile = np.stack(
-            [np.asarray(to_tiled(weight), dtype=bfloat16) for weight in residual_weights]
+            [
+                np.asarray(to_tiled(weight[:, j * slice_width : (j + 1) * slice_width]), dtype=bfloat16)
+                for weight in residual_weights
+                for j in range(tiles_per_layer)
+            ]
         )
 
         embed_weight = self.model.export_embed_weight(
@@ -132,6 +145,7 @@ class HiggsStreamingInferenceService:
             B=self.B,
             num_cols=self.num_cols,
             stream_depth=self.stream_depth,
+            tiles_per_layer=tiles_per_layer,
             context=ctx,
             input_dim=self.input_dim,
             output_dim=self.num_classes,
@@ -397,6 +411,12 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-cols", type=int, default=None)
     parser.add_argument("--stream-depth", type=int, default=32)
+    parser.add_argument(
+        "--tiles-per-layer",
+        type=int,
+        default=1,
+        help="Split each residual layer over this many tiles (tensor parallelism)",
+    )
     parser.add_argument("--bench", action="store_true", help="Show timing for evaluation runs")
     parser.add_argument("--bench-samples", type=int, default=None)
     parser.add_argument(
@@ -418,6 +438,7 @@ def main():
         batch_size=args.batch_size,
         num_cols=args.num_cols,
         stream_depth=args.stream_depth,
+        tiles_per_layer=args.tiles_per_layer,
     )
     print(
         f"  dataset={service.dataset}, epoch={service.epoch}, "

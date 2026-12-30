@@ -3,7 +3,14 @@
 Each tile gets a compile-time initialized local weight buffer, so repeated host
 calls only stream activations in and activations out. The array runs the embed
 stage on the first tile, the residual body on the middle tiles, and the padded
-head stage on the final tile.
+head stage on the next tile.
+
+A residual layer of width H may be split over ``tiles_per_layer`` = k tiles
+(tensor parallelism). The layer input is broadcast to its k tiles; tile j holds
+columns [j*H/k, (j+1)*H/k) of the weight matrix and writes the matching columns
+of the output. A memory tile joins the k slices back into the full activation,
+which is broadcast to the next layer. Activations are stored column-block
+major, so each slice is one contiguous chunk.
 """
 
 from pathlib import Path
@@ -25,11 +32,11 @@ def _stream_loop(stream_depth):
     return range_(stream_depth) if stream_depth > 1 else range(1)
 
 
-def _residual_worker(of_in, of_out, weight_buf, kern, stream_depth):
+def _residual_worker(of_in, of_out, weight_buf, kern, skip_col, stream_depth):
     for _ in _stream_loop(stream_depth):
         x = of_in.acquire(1)
         y = of_out.acquire(1)
-        kern(x, weight_buf, y)
+        kern(x, weight_buf, y, skip_col)
         of_in.release(1)
         of_out.release(1)
 
@@ -64,6 +71,8 @@ def snake_streaming_pipeline(
     B=8,
     num_cols=8,
     stream_depth=32,
+    num_layers=None,
+    tiles_per_layer=1,
     residual_archive_name="resmlp_streaming_kernel.a",
     residual_weights_path=None,
     embed_archive_name=None,
@@ -79,6 +88,11 @@ def snake_streaming_pipeline(
     assert 1 <= num_cols <= 8
     assert B % TILE_BLOCK == 0 and H % TILE_BLOCK == 0
     assert stream_depth >= 1
+    if num_layers is None:
+        raise ValueError("num_layers is required")
+    k = tiles_per_layer
+    assert k >= 1 and H % (k * TILE_BLOCK) == 0, "H must split into k slices of whole 8-wide blocks"
+    Hs = H // k
     if residual_weights_path is None:
         raise ValueError("residual_weights_path is required for streaming inference")
     if embed_archive_name is None or head_archive_name is None:
@@ -99,17 +113,20 @@ def snake_streaming_pipeline(
     fifo_depth = 1 if stream_depth == 1 else 2
 
     hidden_ty = np.ndarray[(B * H,), np.dtype[bfloat16]]
-    hidden_wt_ty = np.ndarray[(H * H,), np.dtype[bfloat16]]
+    slice_ty = np.ndarray[(B * Hs,), np.dtype[bfloat16]]
+    hidden_wt_ty = np.ndarray[(H * Hs,), np.dtype[bfloat16]]
     residual_kernel = Kernel(
         "matmul_relu_skip_infer_bf16",
         residual_archive_name,
-        [hidden_ty, hidden_wt_ty, hidden_ty],
+        [hidden_ty, hidden_wt_ty, slice_ty, np.int32],
     )
 
-    residual_tiles = num_tiles - 2
+    residual_tiles = num_layers * k
+    if residual_tiles + 2 > num_tiles:
+        raise ValueError(f"{num_layers} layers x {k} tiles + embed + head exceed {num_tiles} tiles")
     packed_residual_weights = _load_bf16_array(
         residual_weights_path,
-        (residual_tiles, H * H),
+        (residual_tiles, H * Hs),
         "packed residual weights",
     )
     packed_embed_weights = _load_bf16_array(
@@ -155,7 +172,7 @@ def snake_streaming_pipeline(
     act_out = ObjectFifo(output_ty, name="act_out", depth=fifo_depth)
     hidden_fifos = [
         ObjectFifo(hidden_ty, name=f"act_{i}", depth=fifo_depth)
-        for i in range(residual_tiles + 1)
+        for i in range(num_layers + 1)
     ]
 
     workers = []
@@ -184,25 +201,43 @@ def snake_streaming_pipeline(
         )
     )
 
-    for idx, (col, row) in enumerate(tile_order[1:-1]):
-        weight_buf = Buffer(
-            initial_value=np.array(packed_residual_weights[idx], dtype=np.dtype("bfloat16"), copy=True),
-            name=f"weights_{idx}",
-        )
-        workers.append(
-            Worker(
-                _residual_worker,
-                fn_args=[
-                    hidden_fifos[idx].cons(),
-                    hidden_fifos[idx + 1].prod(),
-                    weight_buf,
-                    residual_kernel,
-                    stream_depth,
-                ],
-                placement=Tile(col=col, row=row),
-                allocation_scheme="basic-sequential",
+    for layer in range(num_layers):
+        if k > 1:
+            # Join in the memory tile below the layer's last compute tile.
+            join_col = tile_order[k * (layer + 1)][0]
+            slice_fifos = hidden_fifos[layer + 1].prod().join(
+                [j * B * Hs for j in range(k)],
+                placement=Tile(col=join_col, row=1),
+                depths=[fifo_depth] * k,
+                obj_types=[slice_ty] * k,
+                names=[f"act_{layer + 1}_slice{j}" for j in range(k)],
             )
-        )
+            outputs = [f.prod() for f in slice_fifos]
+        else:
+            outputs = [hidden_fifos[layer + 1].prod()]
+
+        for j in range(k):
+            idx = layer * k + j
+            col, row = tile_order[1 + idx]
+            weight_buf = Buffer(
+                initial_value=np.array(packed_residual_weights[idx], dtype=np.dtype("bfloat16"), copy=True),
+                name=f"weights_{idx}",
+            )
+            workers.append(
+                Worker(
+                    _residual_worker,
+                    fn_args=[
+                        hidden_fifos[layer].cons(),
+                        outputs[j],
+                        weight_buf,
+                        residual_kernel,
+                        j * Hs // TILE_BLOCK,
+                        stream_depth,
+                    ],
+                    placement=Tile(col=col, row=row),
+                    allocation_scheme="basic-sequential",
+                )
+            )
 
     head_weight_buf = Buffer(
         initial_value=np.array(packed_head_weights, dtype=np.dtype("bfloat16"), copy=True),
@@ -223,7 +258,7 @@ def snake_streaming_pipeline(
                 head_kernel,
                 stream_depth,
             ],
-            placement=Tile(col=tile_order[-1][0], row=tile_order[-1][1]),
+            placement=Tile(col=tile_order[residual_tiles + 1][0], row=tile_order[residual_tiles + 1][1]),
             allocation_scheme="basic-sequential",
         )
     )
@@ -251,6 +286,8 @@ if __name__ == "__main__":
     p.add_argument("--B", type=int, default=8)
     p.add_argument("--cols", type=int, default=8)
     p.add_argument("--stream-depth", type=int, default=32)
+    p.add_argument("--num-layers", type=int, required=True)
+    p.add_argument("--tiles-per-layer", type=int, default=1)
     p.add_argument("--residual-archive-name", default="resmlp_streaming_kernel.a")
     p.add_argument("--residual-weights-path", required=True)
     p.add_argument("--embed-archive-name", required=True)
@@ -269,6 +306,8 @@ if __name__ == "__main__":
         B=args.B,
         num_cols=args.cols,
         stream_depth=args.stream_depth,
+        num_layers=args.num_layers,
+        tiles_per_layer=args.tiles_per_layer,
         residual_archive_name=args.residual_archive_name,
         residual_weights_path=args.residual_weights_path,
         embed_archive_name=args.embed_archive_name,
