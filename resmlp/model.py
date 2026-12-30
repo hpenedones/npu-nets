@@ -14,9 +14,17 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from .quant import fake_quant_per_channel_weight, fake_quant_per_tensor
+
 
 class ResidualLinear(nn.Module):
-    """One residual layer:  y = relu(x @ W) + x"""
+    """One residual layer:  y = relu(x @ W) + x
+
+    QAT mode (``qat=True``) inserts symmetric int8 fake-quant on weights
+    (per-output-channel) and on the residual stream (per-tensor, scale supplied
+    by the parent ``ResMLP``). The skip add stays at int8 because input and
+    output share one ``act_scale``.
+    """
 
     def __init__(self, dim, *, bias=False, init_scale=0.1):
         super().__init__()
@@ -29,8 +37,19 @@ class ResidualLinear(nn.Module):
         # Scale down to prevent activation explosion across 32 layers
         with torch.no_grad():
             self.weight.mul_(init_scale)
+        self.qat = False
+        self._act_scale_ref = None  # set by parent ResMLP when QAT is enabled
 
     def forward(self, x):
+        if self.qat:
+            scale = self._act_scale_ref()
+            x = fake_quant_per_tensor(x, scale)
+            w = fake_quant_per_channel_weight(self.weight)
+            y = x @ w
+            if self.bias is not None:
+                y = y + self.bias
+            y = fake_quant_per_tensor(y, scale)
+            return torch.relu(y) + x
         y = x @ self.weight
         if self.bias is not None:
             y = y + self.bias
@@ -71,13 +90,64 @@ class ResMLP(nn.Module):
             ]
         )
         self.head = nn.Linear(hidden_dim, num_classes)
+        # One shared activation scale for the residual stream (LSQ-style learnable).
+        # Inactive until enable_qat() is called; default value chosen so a fresh
+        # call to enable_qat() without calibration still produces a sensible
+        # quantization grid.
+        self.act_scale = nn.Parameter(torch.tensor(1.0), requires_grad=False)
+        self.qat = False
 
     def forward(self, x):
         x = x.view(x.size(0), -1)
         x = self.embed(x)
+        if self.qat:
+            x = fake_quant_per_tensor(x, self.act_scale)
         for layer in self.layers:
             x = layer(x)
         return self.head(x)
+
+    def enable_qat(self, learnable_scale=True):
+        """Switch the residual body into QAT mode.
+
+        Each ``ResidualLinear`` gets a closure over ``self.act_scale`` so all
+        layers share one quantization grid for the streamed activations. Embed
+        and head stay in fp/bf16.
+        """
+        self.qat = True
+        self.act_scale.requires_grad_(bool(learnable_scale))
+        for layer in self.layers:
+            layer.qat = True
+            layer._act_scale_ref = lambda: self.act_scale
+
+    def disable_qat(self):
+        self.qat = False
+        for layer in self.layers:
+            layer.qat = False
+            layer._act_scale_ref = None
+
+    @torch.no_grad()
+    def calibrate_act_scale(self, sample_inputs, percentile=99.9):
+        """Initialise ``act_scale`` from observed embed-output activations.
+
+        ``sample_inputs`` is an iterable of input batches. We gather the abs
+        values of the post-embed activations, take the ``percentile`` quantile,
+        and divide by 127 to get a symmetric int8 scale.
+        """
+        was_training = self.training
+        self.eval()
+        flat = []
+        for batch in sample_inputs:
+            x = batch.view(batch.size(0), -1)
+            x = self.embed(x)
+            flat.append(x.abs().flatten().cpu())
+        if not flat:
+            raise ValueError("calibrate_act_scale received no samples")
+        all_abs = torch.cat(flat)
+        q = torch.quantile(all_abs, percentile / 100.0).item()
+        self.act_scale.data.fill_(max(q / 127.0, 1e-6))
+        if was_training:
+            self.train()
+        return self.act_scale.item()
 
     def zero_linear_biases(self):
         with torch.no_grad():
@@ -96,6 +166,48 @@ class ResMLP(nn.Module):
             W = layer.weight.detach().cpu().float().numpy()
             weights.append(W.astype(bfloat16))
         return weights
+
+    def export_residual_weights_int8(self):
+        """Export residual-layer weights for the int8 NPU kernel.
+
+        Returns a dict with:
+            ``weights``      list of ``(H, H) int8`` arrays (per-output-channel
+                             symmetric quantization).
+            ``rescale_mul``  list of ``(H,) int16`` arrays — fused weight scale,
+                             applied as ``out_i8 = sat((acc_i32 * mul) >> shift)``.
+            ``rescale_shift``list of ``int`` — uniform right-shift per layer.
+            ``act_scale``    float — the shared residual-stream scale.
+
+        With ``s_in == s_out == act_scale`` per residual tile, the only rescale
+        factor needed in the post-mmul step is ``s_w[j]`` (the activation scales
+        cancel). We pack that into an int16 multiplier + per-layer right-shift
+        so the kernel can do a saturating fixed-point round.
+        """
+        from .quant import per_channel_weight_scales, quantize_to_int8
+
+        weights = []
+        rescale_mul = []
+        rescale_shift = []
+        for layer in self.layers:
+            w = layer.weight.detach().cpu().float()
+            s_w = per_channel_weight_scales(w).squeeze(0)  # (H,)
+            w_q = quantize_to_int8(w, s_w.unsqueeze(0)).numpy()
+            # Fold s_w[j] into a (mul[j] >> shift) fixed-point pair. Pick shift
+            # so the largest s_w fills int16 range without overflow.
+            s_max = float(s_w.max().item())
+            # 2^shift * s_max <= 32767  =>  shift <= log2(32767 / s_max)
+            shift = max(0, min(30, int(np.floor(np.log2(32767.0 / max(s_max, 1e-12))))))
+            mul = np.round(s_w.numpy() * (1 << shift)).astype(np.int32)
+            mul = np.clip(mul, -32768, 32767).astype(np.int16)
+            weights.append(w_q)
+            rescale_mul.append(mul)
+            rescale_shift.append(shift)
+        return {
+            "weights": weights,
+            "rescale_mul": rescale_mul,
+            "rescale_shift": rescale_shift,
+            "act_scale": float(self.act_scale.item()),
+        }
 
     def export_npu_weights(self):
         """Backward-compatible alias for residual-layer export."""

@@ -232,6 +232,7 @@ def build_checkpoint(args, epoch, model, optimizer, scheduler, eval_name, eval_m
         "ema_decay": args.ema_decay,
         "selection_metric": args.selection_metric,
         "npu_batch_size": getattr(args, "npu_batch_size", getattr(args, "batch_size", None)),
+        "qat": getattr(args, "qat", False),
     }
     if ema_model is not None:
         checkpoint["train_model"] = model.state_dict()
@@ -280,6 +281,25 @@ def parse_args(argv=None):
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--resume-mode", choices=("full", "weights_only"), default="full")
     parser.add_argument("--save-dir", type=str, default="build/higgs_checkpoints")
+    parser.add_argument(
+        "--qat",
+        action="store_true",
+        help="Enable int8 QAT on the residual body. Calibrates a shared act_scale "
+             "from a few train batches, then trains with fake-quant on weights "
+             "(per-output-channel) and on the residual stream (per-tensor).",
+    )
+    parser.add_argument(
+        "--qat-calib-batches",
+        type=int,
+        default=8,
+        help="Number of train batches used to initialize the QAT activation scale.",
+    )
+    parser.add_argument(
+        "--qat-act-scale-learnable",
+        action="store_true",
+        default=True,
+        help="Train the residual-stream activation scale (LSQ-style). On by default.",
+    )
     return parser.parse_args(argv)
 
 
@@ -356,31 +376,6 @@ def main(argv=None):
     print(f"  ema_decay: {args.ema_decay:g}")
     print(f"  selection_metric: {args.selection_metric}")
 
-    optimizer = build_optimizer(args, model.parameters())
-    scheduler = build_scheduler(args, optimizer)
-    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
-    ema = ModelEma(model, args.ema_decay) if args.ema_decay > 0 else None
-
-    start_epoch = 0
-    if resume_ckpt:
-        if args.resume_mode == "full":
-            resume_model_state = resume_ckpt.get("train_model", resume_ckpt["model"])
-            model.load_state_dict(resume_model_state)
-            if ema is not None:
-                ema_state = resume_ckpt.get("model", resume_model_state)
-                ema.load_state_dict(ema_state)
-            optimizer.load_state_dict(resume_ckpt["optimizer"])
-            optimizer_to_device(optimizer, device)
-            if scheduler is not None and resume_ckpt.get("scheduler") is not None:
-                scheduler.load_state_dict(resume_ckpt["scheduler"])
-            start_epoch = resume_ckpt["epoch"] + 1
-            print(f"Resumed from epoch {start_epoch}")
-        else:
-            model.load_state_dict(resume_ckpt["model"])
-            if ema is not None:
-                ema.load_state_dict(resume_ckpt["model"])
-            print("Loaded model weights from checkpoint; optimizer/scheduler reinitialized")
-
     train_loader, val_loader, test_loader = get_dataset_dataloaders(
         dataset_name,
         args.batch_size,
@@ -392,6 +387,56 @@ def main(argv=None):
         eval_num_workers=args.eval_num_workers,
         pin_memory=(device == "cuda"),
     )
+
+    # Resume model weights *before* QAT enable, so calibration sees the
+    # checkpoint's actual activations.
+    if resume_ckpt and args.resume_mode == "weights_only":
+        model.load_state_dict(resume_ckpt["model"])
+        print("Loaded model weights from checkpoint; optimizer/scheduler reinitialized")
+    elif resume_ckpt and args.resume_mode == "full":
+        resume_model_state = resume_ckpt.get("train_model", resume_ckpt["model"])
+        model.load_state_dict(resume_model_state)
+
+    if args.qat:
+        non_blocking = device == "cuda"
+        calib_iter = iter(train_loader)
+        sample_batches = []
+        for _ in range(max(1, args.qat_calib_batches)):
+            try:
+                features, _ = next(calib_iter)
+            except StopIteration:
+                break
+            sample_batches.append(features.to(device, non_blocking=non_blocking))
+        scale = model.calibrate_act_scale(sample_batches)
+        model.enable_qat(learnable_scale=args.qat_act_scale_learnable)
+        print(
+            f"  qat: enabled, act_scale={scale:.4g} "
+            f"(learnable={args.qat_act_scale_learnable}, calib_batches={len(sample_batches)})"
+        )
+
+    optimizer = build_optimizer(args, model.parameters())
+    scheduler = build_scheduler(args, optimizer)
+    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+    ema = ModelEma(model, args.ema_decay) if args.ema_decay > 0 else None
+
+    start_epoch = 0
+    if resume_ckpt and args.resume_mode == "full":
+        if ema is not None:
+            ema_state = resume_ckpt.get("model", resume_ckpt.get("train_model", resume_ckpt["model"]))
+            ema.load_state_dict(ema_state)
+        # Optimizer/scheduler resume only when not switching to QAT (parameter
+        # set may have changed because of the new learnable act_scale).
+        if not args.qat:
+            optimizer.load_state_dict(resume_ckpt["optimizer"])
+            optimizer_to_device(optimizer, device)
+            if scheduler is not None and resume_ckpt.get("scheduler") is not None:
+                scheduler.load_state_dict(resume_ckpt["scheduler"])
+            start_epoch = resume_ckpt["epoch"] + 1
+            print(f"Resumed from epoch {start_epoch}")
+        else:
+            print("Resumed model weights for QAT fine-tune; optimizer/scheduler reinitialized")
+    elif resume_ckpt and args.resume_mode == "weights_only" and ema is not None:
+        ema.load_state_dict(resume_ckpt["model"])
     eval_loader = val_loader if val_loader is not None else test_loader
     eval_name = "val" if val_loader is not None else "test"
     print(f"Data split ({dataset_name}): train={len(train_loader.dataset):,}, {eval_name}={len(eval_loader.dataset):,}")
