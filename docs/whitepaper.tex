@@ -20,7 +20,7 @@
   linkcolor=blue!60!black,
   urlcolor=blue!60!black,
   citecolor=blue!60!black,
-  pdftitle={NPU-Native Neural Networks on AMD XDNA 2: A trained network at 90\% of the advertised TOPS},
+  pdftitle={NPU-Native Neural Networks on AMD XDNA 2: A trained network at the advertised 50 TOPS},
   pdfauthor={Hugo Penedones}
 }
 \setlist{nosep}
@@ -36,7 +36,7 @@
 \maketitle
 
 \begin{center}
-\large\color{black!70} A trained network at 90\% of the advertised TOPS
+\large\color{black!70} A trained network at the advertised 50 TOPS
 \end{center}
 
 \begin{abstract}
@@ -49,8 +49,9 @@ bias are all part of that product. A small generator emits a schedule that start
 one matrix instruction per cycle and keeps the matrix unit busy 98\% of the time
 in isolation. The resulting 32-layer network has 496k weights. Trained on HIGGS,
 it scores 78.17\% on the 500k-event test set on the NPU, bit-exact with an
-integer reference, at about 45 TOPS (45M events/s) during dispatch. Including host packing
-and copies, it processes about 25M events/s, roughly $8\times$ our best
+integer reference. From raw features in host memory to scores in host memory, it
+sustains 51M events/s, or 51 TOPS, with the NPU clock near 1.75~GHz; an earlier
+session with a slower clock gave about 45 TOPS. The faster rate is roughly $18\times$ our best
 CPU result for the same network. This is not a production trigger deployment, a state-of-the-art
 accuracy claim, or an energy study.
 \end{abstract}
@@ -72,9 +73,9 @@ requirements motivate interest in high throughput and low latency
 system; it does not establish suitability for a production trigger.
 
 The central result is co-design: once the layer is shaped so that nothing but
-matrix instructions remains in its inner loop, a trained network runs at about
-90\% of the advertised peak. The bottleneck of our earlier design was the kernel,
-not the array, its memory, or the host.
+matrix instructions remains in its inner loop, a trained network reaches the advertised 50 TOPS. The bottleneck of our earlier design was the kernel,
+not the array or its memory. Once the kernel was fast, the host became the
+bottleneck, and letting the array reorder its own input removed that too.
 HIGGS classifiers, tabular-learning models, FPGA trigger
 systems, and spatial accelerators provide context
 \cite{baldi-higgs,xgboost-kdd,lightgbm-nips,catboost-paper,rtdl-revisiting,grinsztajn-tabular,tabnet,node-paper,duarte-fpga,hls4ml,dadiannao,eyeriss,tpu-isca17}.
@@ -106,7 +107,7 @@ Property & Why it matters here \\
 32 compute tiles (8 columns $\times$ 4 rows) & Depth maps naturally to tile count; our design uses one tile for the embed, 30 for the hidden layers, and one for the head. \\
 About 64 KB local SRAM per compute tile \cite{amd-aie,amd-npu-linux} & Parameters must stay small enough to live locally; that strongly constrains hidden width. \\
 One 8$\times$8$\times$8 INT8 matrix instruction (512 multiply--adds) per tile per cycle & This is where the TOPS are. Any cycle that does not start one is lost. \\
-8$\times$8 blocked data layout & Widths and batch sizes should be divisible by 8, and host-side packing must respect tiled layouts. \\
+8$\times$8 blocked data layout & Widths and batch sizes should be divisible by 8, and plain rows must be reordered into blocks. Here the first tile does it. \\
 Explicit first-in, first-out (FIFO) channels, direct memory access (DMA), and routing & Data movement is part of the design, not an afterthought hidden behind a cache hierarchy. \\
 IRON runtime, MLIR-AIE compiler flow, and Xilinx Runtime (XRT) & The implementation programs the array close to the hardware model rather than through a high-level opaque runtime. \\
 \bottomrule
@@ -119,8 +120,9 @@ local memory.}
 
 Counting a multiply and an add as two operations, the array performs
 $32 \times 512 \times 2 = 32{,}768$ operations per cycle, so 50 TOPS corresponds
-to a clock of about 1.53~GHz. We report TOPS the same way: twice the executed
-multiply--adds, divided by the time from launch to completion.
+to a clock of about 1.53~GHz. The clock is not fixed: the driver lists speeds up to
+1.8~GHz, which would give 59 TOPS. We report TOPS as twice the executed
+multiply--adds divided by elapsed time.
 
 \section{A network made only of matrix products}
 
@@ -165,8 +167,8 @@ uses 16~KB for its weights and 16~KB for two activation buffers of 64 events, ou
 \centering
 \includegraphics[width=\textwidth]{higgs_xdna2_model_hardware_mapping.pdf}
 \caption{Model-to-hardware mapping. Every layer has its own tile, and all
-matrix products run on the NPU. The host quantizes the features to uint8, adds
-the constant channels, reorders the data into $8 \times 8$ blocks, and reads back one score per event.}
+matrix products run on the NPU. The host quantizes the features to uint8 and reads back one score per event. The first
+tile's DMA reorders the rows into $8 \times 8$ blocks as they arrive.}
 \label{fig:model-hardware-mapping}
 \end{figure}
 
@@ -278,29 +280,45 @@ network is measured on the NPU. The new network is a single training run with on
 
 \subsection{Throughput and use of the advertised TOPS}
 
-Table~\ref{tab:higgs-throughput} shows the trained network scoring the full test
-set. Peak speed does not need enormous dispatches: 16,384 events, or 0.42~ms of
-work, already reach 39 TOPS. Smaller dispatches pay for filling and draining a
-32-stage pipeline and for the fixed launch cost.
+Table~\ref{tab:higgs-throughput} shows the trained network scoring the test
+set, starting from raw floating-point features. Peak speed does not need enormous
+dispatches: 16,384 events, or 0.43~ms of work, already reach 45 TOPS. Smaller
+dispatches pay for filling and draining a 32-stage pipeline and for the fixed launch cost.
+
+\paragraph{Keeping the host out of the way.}
+Our first version of this network computed at 45M events/s but delivered only
+25M, because the host reordered every batch into $8 \times 8$ blocks, copied back
+padded outputs, and left the NPU idle meanwhile. Three changes removed that cost:
+\begin{itemize}
+  \item The first tile's DMA engine reorders plain rows as they arrive (Appendix~\ref{app:schedule}).
+  \item The last tile returns only the score, 2 bytes per event instead of 16.
+  \item The host fills the next buffer while the NPU works, using three buffers in turn.
+\end{itemize}
+Measured alternately in the same session, this raised throughput
+from 25.6M to 51.4M events/s at the largest dispatch, even though the new figure also
+includes converting the raw features to uint8. The cost is latency: up to three
+dispatches are in flight at once.
 
 \begin{table}[t]
 \centering
 \small
 \begin{tabular}{@{}rrrrr@{}}
 \toprule
-Events per dispatch & Dispatch time & NPU events/s & Events/s with host & TOPS (range) \\
+& \multicolumn{2}{c}{One dispatch alone} & \multicolumn{2}{c}{Streaming, host included} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Events per dispatch & Time & TOPS & Events/s & TOPS (range) \\
 \midrule
-4,096   & 0.20 ms & 20.6M & 16.2M & 20.5 (20.4--20.7) \\
-16,384  & 0.42 ms & 39.3M & 24.6M & 39.1 (38.5--39.1) \\
-65,536  & 1.47 ms & 44.5M & 19.8M & 44.2 (41.2--47.8) \\
-262,144 & 5.9 ms  & 44.8M & 25.3M & 44.5 (44.1--45.7) \\
+4,096   & 0.19 ms & 21.2 & 31.1M & 30.9 (30.9--30.9) \\
+16,384  & 0.43 ms & 38.2 & 45.0M & 44.7 (44.7--44.8) \\
+65,536  & 1.40 ms & 46.5 & 50.4M & 50.1 (50.0--50.2) \\
+262,144 & 5.5 ms  & 47.4 & 51.4M & 51.0 (50.8--51.0) \\
 \bottomrule
 \end{tabular}
-\caption{Trained network on the 500k-event test set, all 32 tiles, default power
-mode. Values are medians over five runs, each itself a median over
-repeated dispatches; the range covers those runs. ``With host'' starts from uint8 rows
-in host memory and ends with scores there; it excludes converting
-the raw features to uint8. The last dispatch of each pass is padded.}
+\caption{Trained network on the HIGGS test set, all 32 tiles, default power
+mode. Values are medians over five runs in one session, and the range covers those runs.
+``One dispatch alone'' times launch to completion. ``Streaming'' goes from
+raw float features to scores, both in host memory, over about 8M events (the
+test set repeated).}
 \label{tab:higgs-throughput}
 \end{table}
 
@@ -308,18 +326,18 @@ the raw features to uint8. The last dispatch of each pass is padded.}
 We measured the kernel alone by letting each tile apply its own layer
 16,384 times without communication. The core cycle counter reads 2,089 cycles
 per layer against the ideal 2,048, so the matrix unit is busy 98.0\% of the time.
-In those runs the clock implied by the dispatch time was 1.33--1.40~GHz,
-below the 1.53~GHz that 50 TOPS requires. In that test, the remaining gap is mostly clock speed,
-which also appears to vary between runs. The full network has one further built-in loss: its first and last tiles have
+Dividing cycles by dispatch time gives the clock: about 1.75~GHz in the session of
+Table~\ref{tab:higgs-throughput}, but only 1.33--1.40~GHz in earlier runs, when the full
+network reached about 45 TOPS. We do not know what sets the clock, so
+the cycle count is the more portable result. The full network has one further built-in loss: its first and last tiles have
 smaller matrices, which caps it at about 95\% of the rate of 32 full layers.
-We have not measured cycle-level utilization inside the full pipeline.
+At 1.75~GHz the best streaming rate corresponds to roughly 2,150 cycles per batch, about 3\% more than the
+kernel alone. This is an estimate, since we have not read the counters inside the full pipeline.
 
 \paragraph{Comparison with the first design.}
 The first design reached 16.5M events/s with host work included, or 30--35M
 with larger dispatches, on a network with 16 times fewer weights. The new
-network does about 16 times more arithmetic per event at a similar event rate. With host work
-included, the host is now the bottleneck again: packing and copying
-cut 45M events/s to about 25M.
+network does about 16 times more arithmetic per event and is still faster with host work included.
 
 \begin{table}[t]
 \centering
@@ -328,7 +346,7 @@ cut 45M events/s to about 25M.
 \toprule
 Reference & Hardware & Model architecture & Samples/s & Latency & Price estimate (USD) \\
 \midrule
-This work & AMD Ryzen AI 9 HX 370 mini PC & 32-layer INT8 network, 496k weights, on HIGGS & 25M with host (45M NPU) & 0.2--6 ms per dispatch & \(\sim\$1{,}000\) \\
+This work & AMD Ryzen AI 9 HX 370 mini PC & 32-layer INT8 network, 496k weights, on HIGGS & 51M with host & 0.2--6 ms per dispatch; more when streaming & \(\sim\$1{,}000\) \\
 Duarte et al.~\cite{duarte-fpga} & Xilinx KU115 FPGA board & small fully connected trigger network & 13M & 75 ns & \(\sim\$13{,}000\) \\
 Duarte et al.~\cite{duarte-fpga} & Intel Arria 10 GX1150 FPGA board & same benchmark network & 11M & 74 ns & \(\sim\$10{,}000\) \\
 Duarte et al.~\cite{duarte-fpga} & Xilinx ZC706 FPGA board & same benchmark network & 17M & 57 ns & \(\sim\$3{,}500\) \\
@@ -361,10 +379,10 @@ with 12 threads; the GPU path uses eager PyTorch on ROCm.
 Path & Best batch size & Events/s & Test accuracy \\
 \midrule
 CPU, float32 & 4,096  & 0.49M & 78.15\% \\
-CPU, INT8    & 16,384 & 3.0M & 78.15\% \\
-GPU, float32 & 262,144 & 0.59M & 78.15\% \\
+CPU, INT8    & 16,384 & 2.9M & 78.15\% \\
+GPU, float32 & 262,144 & 0.60M & 78.15\% \\
 GPU, float16 & 4,096  & 2.3M & 78.17\% \\
-\textbf{NPU, INT8, with host} & 262,144 per dispatch & \textbf{25M} & \textbf{78.17\%} \\
+\textbf{NPU, INT8, with host} & 262,144 per dispatch & \textbf{52M} & \textbf{78.17\%} \\
 \bottomrule
 \end{tabular}
 \caption{The same trained network on the three processors of one chip. CPU and GPU
@@ -374,21 +392,24 @@ hence the small accuracy differences.}
 \label{tab:cpu-baseline}
 \end{table}
 
-With host work included, the NPU is about $8\times$ faster than the best CPU path and
-$11\times$ faster than the best GPU path. The CPU and GPU programs are
-straightforward PyTorch, not hand-tuned like the NPU kernel, so these ratios
+With host work included, the NPU is about $18\times$ faster than the best CPU path and
+$23\times$ faster than the best GPU path. The CPU and GPU programs are
+straightforward PyTorch. They are not hand-tuned like the NPU kernel, and the GPU path does not
+overlap copies with computation as the NPU path does. These ratios
 compare what we could run, not the limits of the other processors. The machine was in
 normal desktop use during all measurements.
 
 \section{Discussion}
 
 \begin{itemize}
-  \item \textbf{A trained network can use the advertised TOPS.} It sustains about 45 of the
-        50, on real data, with every output checked.
+  \item \textbf{A trained network can use the advertised TOPS.} It sustains 51 TOPS at a
+        1.75~GHz clock and about 45 at a slower one, on real data, with every output checked.
   \item \textbf{Being close to your own kernel's speed proves little.} The first design
         was within 2\% of a ceiling that was itself about 2\% of the chip's peak.
   \item \textbf{The layer and the schedule must be designed together.} A fast schedule was possible
         because the layer contains nothing but the matrix product.
+  \item \textbf{The host needs the same care as the kernel.} Avoidable host work was hiding half
+        of the throughput.
   \item \textbf{More compute helped, modestly.} Sixteen times more weights
         gained about one point of accuracy over the 32-wide network. Training also
         changed, so this is not a controlled scaling study.
@@ -403,13 +424,12 @@ design suits throughput rather than microsecond latency.
 \section{Conclusion and next steps}
 
 A 32-layer INT8 network, built only from matrix products and trained on HIGGS,
-runs at about 45 TOPS on an NPU advertised at 50, and scores 78.17\% on the test
-set. The gain came from removing everything except matrix instructions from the inner loop.
+sustains 51 TOPS on an NPU advertised at 50, host work included, and scores 78.17\% on the test
+set. The gain came from removing everything except matrix instructions from the inner loop, and
+then everything avoidable from the host.
 
-The most direct next steps are to reduce host work, which now costs almost half
-of the NPU's throughput; to test whether wider layers or repeated
-passes through the same layers turn the available compute into more accuracy; and
-to repeat training with several seeds. Energy use remains unmeasured.
+The most direct next steps are to test whether wider layers or repeated
+passes through the same layers turn the available compute into more accuracy, and to repeat training with several seeds. Energy use remains unmeasured.
 
 \clearpage
 \appendix
@@ -499,6 +519,13 @@ read, so each pointer simply advances by one block, with occasional rewinds held
 removes the address arithmetic that dominated the compiled kernel. The weights
 and the activation buffers sit in separate memory banks, so their
 accesses do not collide.
+
+\paragraph{Input order.} The kernel reads $8 \times 8$ blocks, but the host writes
+plain rows. A tile's DMA can reorder data as it arrives, but with only three nested
+strides, and keeping consecutive events together would need four. The order of events
+within a batch does not matter to the network, so event $e$ goes to row
+$\lfloor e/8 \rfloor$ of block row $e \bmod 8$. Two of the four strides then merge into
+one, and the last tile restores the original order when it writes the scores.
 
 \FloatBarrier
 \clearpage

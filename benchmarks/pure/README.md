@@ -9,17 +9,18 @@ of `W` is the skip connection, and a constant channel can supply the bias.
 
 | Test (synthetic weights, every output checked) | TOPS |
 |---|---:|
-| `resident 16384`: each tile repeats its own layer | 42.9-47.4 |
-| `pipe 4096`: distinct layers, 262,144 events per dispatch | 35.7-42.4 |
-| `pipe 64`: distinct layers, 4,096 events per dispatch | 17.5 |
+| `resident 16384`: each tile repeats its own layer | 55.6-57.1 |
+| `pipe 4096`: distinct layers, 262,144 events per dispatch | 46.4 |
+| `pipe 64`: distinct layers, 4,096 events per dispatch | 20.7 |
 
-TOPS = 2 x executed MACs / launch-to-completion time, medians of 15 dispatches,
-range over separate runs in the Default power mode.
+TOPS = 2 x executed MACs / launch-to-completion time, medians of 15 dispatches
+in the Default power mode.
 
-The core counter (`CYCLES=1`) reads 2,089 cycles per resident layer against an
-ideal 2,048: 98.0% MAC utilization. That figure is for the resident test only;
-pipeline utilization has not been measured. The clock implied by dispatch time
-was 1.33-1.40 GHz in those runs, and the advertised 50 TOPS needs about 1.53 GHz.
+**These figures move with the NPU clock.** The core counter (`CYCLES=1`) always
+reads 2,089 cycles per resident layer against an ideal 2,048 (98.0% MAC
+utilization), but the clock implied by dispatch time was about 1.75 GHz here and
+1.33-1.40 GHz in earlier runs, which gave 42.9-47.4 TOPS resident. The driver
+lists up to 1.8 GHz; the advertised 50 TOPS needs about 1.53 GHz.
 
 ## Trained on HIGGS
 
@@ -27,17 +28,21 @@ Accuracy on the 500,000-event test set, scored on the NPU, is 78.17% with ROC
 AUC 0.8673. Every NPU output equals the integer reference. One seed, 15 epochs,
 about 20 minutes on a Radeon 890M; weights chosen on 100k validation events.
 
-| Events per dispatch | Dispatch | NPU events/s | With host | TOPS, five runs |
-|---:|---:|---:|---:|---:|
-| 4,096 | 0.20 ms | 20.6M | 16.2M | 20.4-20.7 |
-| 16,384 | 0.42 ms | 39.3M | 24.6M | 38.5-39.1 |
-| 65,536 | 1.47 ms | 44.5M | 19.8M | 41.2-47.8 |
-| 262,144 | 5.9 ms | 44.8M | 25.3M | 44.1-45.7 |
+| Events per dispatch | One dispatch | Streaming, floats to scores | Streaming TOPS |
+|---:|---:|---:|---:|
+| 4,096 | 0.19 ms | 31.1M events/s | 30.9 |
+| 16,384 | 0.43 ms | 45.0M events/s | 44.7 |
+| 65,536 | 1.40 ms | 50.4M events/s | 50.1 |
+| 262,144 | 5.5 ms | 51.4M events/s | 51.0 |
 
-"With host" goes from uint8 rows to scores and excludes feature quantization.
-The last dispatch of each pass is padded. Same weights elsewhere on this machine
-(`baseline.py`, best batch size): CPU INT8 3.0M, CPU float32 0.49M, GPU float16
-2.3M events/s.
+Medians of five runs, host work included. Three things keep the host out of the
+way (`stream.py`): the first tile's DMA reorders plain rows into blocks, the last
+tile returns only scores, and the host fills the next buffer while the NPU works.
+Up to three dispatches are in flight, so latency is higher than one dispatch.
+
+Same weights elsewhere on this machine, from uint8 rows (`baseline.py`, best
+batch size): CPU INT8 2.9M, CPU float32 0.49M, GPU float16 2.3M events/s. The
+NPU reaches 52.0M from uint8 rows.
 
 Training is sensitive to the learning rate of the hidden layers: 0.02 collapsed
 to a constant output, and 0.004 without weight decay became unstable after a few

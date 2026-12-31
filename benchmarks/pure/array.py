@@ -14,6 +14,11 @@ import numpy as np
 
 SHIFT, HEAD_SHIFT, B, H, INPUTS = 7, 6, 64, 128, 32
 
+# The first tile's DMA turns plain 32-byte rows into 8x8 blocks as they arrive.
+# Event e goes to row e // 8 of block row e % 8: any order works as long as the
+# head undoes it, and this one needs only the three dimensions a tile DMA has.
+ROWS_TO_BLOCKS = [(8, 8), (INPUTS, 64), (8, 1)]
+
 
 def blocks(a):
     """Row-major [..., m, n] -> 8x8 blocks, row blocks first."""
@@ -113,22 +118,22 @@ def pipe_design(batches, weights):
     act, matrix = arr(B * H), arr(H * H, np.int8)
     layer = Kernel("layer", "net.a", [act, matrix, act])
     embed = Kernel("embed", "net.a", [arr(B * INPUTS), arr(INPUTS * H, np.int8), act])
-    head = Kernel("head", "net.a", [act, arr(H * 8, np.int8), arr(B * 8, np.int16)])
+    head = Kernel("head", "net.a", [act, arr(H * 8, np.int8), arr(B, np.int16)])
 
     def work(src, dst, w, f):
         f(src.acquire(1), w, dst.acquire(1))
         src.release(1)
         dst.release(1)
 
-    types = [arr(B * INPUTS)] + [act] * 31 + [arr(B * 8, np.int16)]
+    types = [arr(B * INPUTS)] + [act] * 31 + [arr(B, np.int16)]
     fifos = [ObjectFifo(t, depth=2, name=f"act{i}") for i, t in enumerate(types)]
     stages = [(embed, weights["embed"])] + [(layer, w) for w in weights["body"]] + [(head, weights["head"])]
-    workers = [Worker(work, fn_args=[fifos[i].cons(), fifos[i + 1].prod(),
+    workers = [Worker(work, fn_args=[fifos[i].cons(dims_from_stream=None if i else ROWS_TO_BLOCKS), fifos[i + 1].prod(),
                                      Buffer(initial_value=panels(w), name=f"w{i}"), f],
                       placement=Tile(*coord), stack_size=1024)
                for i, ((f, w), coord) in enumerate(zip(stages, snake_tile_order(8), strict=True))]
     rt = Runtime()
-    with rt.sequence(arr(batches * B * INPUTS), arr(batches * B * 8, np.int16)) as (src, dst):
+    with rt.sequence(arr(batches * B * INPUTS), arr(batches * B, np.int16)) as (src, dst):
         rt.start(*workers)
         tg = rt.task_group()
         rt.fill(fifos[0].prod(), src, task_group=tg)
@@ -178,46 +183,48 @@ def load_weights():
     return {k: f[k] for k in ("embed", "body", "head")}, f["lo"], f["hi"]
 
 
-def run_higgs(batches, trials=8):
-    """Score the whole test set; every raw NPU output must equal the NumPy oracle."""
+def run_higgs(batches, trials=8, passes=16):
+    """Score the whole test set; every NPU output must equal the NumPy oracle."""
     import torch
     from sklearn.metrics import roc_auc_score
     from benchmarks.int8.tile.xrt_gate import dispatch
     from benchmarks.pure.model import integer_forward, quantize_inputs
+    from benchmarks.pure.stream import Stream, copy_rows, quantizer
 
     weights, lo, hi = load_weights()
     data = torch.load(os.environ["HIGGS"], weights_only=True, mmap=True)
+    raw = data["test_features"].numpy()
     x = quantize_inputs(data["test_features"], torch.from_numpy(lo), torch.from_numpy(hi)).numpy()
     truth, n, size = data["test_labels"].numpy().reshape(-1), len(x), batches * B
-    x = np.concatenate([x, np.zeros((-n % size, INPUTS), np.uint8)])
-    ref = np.concatenate([integer_forward(c, weights) for c in np.array_split(x, 64)])
-    chunks = [(blocks(c.reshape(batches, B, INPUTS)), blocks(r.reshape(batches, B, 8)).ravel())
-              for c, r in zip(x.reshape(-1, size, INPUTS), ref.reshape(-1, size, 8))]
-    times, wall = [], []
-    with dispatch(size * INPUTS, size * 16) as run:
-        for t in range(trials + 1):
-            scores = []
-            for inp, expected in chunks:
-                got, us = run(inp, ~expected)
-                got = got.view(np.int16)
-                np.testing.assert_array_equal(got, expected)
-                scores.append(got.reshape(-1, 8, 8)[:, :, 0].ravel())
-                if t:
-                    times.append(us)
-        for t in range(trials + 1):  # uint8 host rows in, scores out
-            t0 = perf_counter_ns()
-            for c in x.reshape(-1, size, INPUTS):
-                got, _ = run(blocks(c.reshape(batches, B, INPUTS)))
-                got.view(np.int16).reshape(-1, 8, 8)[:, :, 0].copy()
-            if t:
+    ref = np.concatenate([integer_forward(c, weights)[:, 0] for c in np.array_split(x, 64)])
+
+    # Repeat the test set so that streaming runs for a while and needs no padding.
+    total = passes * n // size * size
+    rows, floats, expected = (np.resize(a, (total, *a.shape[1:])) for a in (x, raw, ref))
+    times, scores, rates = [], np.empty(total, np.int16), {}
+    with dispatch(size * INPUTS, size * 2) as run:
+        for _ in range(trials + 1):
+            for i in range(0, min(total, n + size - 1) // size * size, size):
+                got, us = run(rows[i:i + size], ~expected[i:i + size])
+                np.testing.assert_array_equal(got.view(np.int16), expected[i:i + size])
+                times.append(us)
+        stream = Stream(run, size)
+        for name, source, fill in (("rows", rows, copy_rows), ("floats", floats, quantizer(lo, hi))):
+            wall = []
+            for _ in range(trials + 1):
+                scores[:] = ~expected
+                t0 = perf_counter_ns()
+                stream(source, fill, scores)
                 wall.append((perf_counter_ns() - t0) / 1000)
-    scores = np.concatenate(scores)[:n]
-    macs = size * sum(w.size for w in weights.values())
-    return summary(times, macs, mode="higgs", batches=batches, n_test=n,
-                   launch_Mev_s=round(size / np.median(times), 2),
-                   host_Mev_s=round(len(x) / np.median(wall), 2),
-                   npu_accuracy=round(float(((scores > 0) == truth).mean()), 5),
-                   npu_auc=round(float(roc_auc_score(truth, scores)), 5))
+                np.testing.assert_array_equal(scores, expected)
+            rates[f"stream_{name}_Mev_s"] = round(total / np.median(wall[1:]), 2)
+        del stream
+    macs = sum(w.size for w in weights.values())
+    return summary(times[1:], size * macs, mode="higgs", batches=batches, n_test=n,
+                   launch_Mev_s=round(size / np.median(times[1:]), 2), **rates,
+                   stream_TOPS=round(2 * macs * rates["stream_floats_Mev_s"] / 1e6, 2),
+                   npu_accuracy=round(float(((scores[:n] > 0) == truth).mean()), 5),
+                   npu_auc=round(float(roc_auc_score(truth, scores[:n])), 5))
 
 
 def run_pipe(batches, weights, trials=15):
@@ -228,28 +235,20 @@ def run_pipe(batches, weights, trials=15):
         h = apply(x, weights["embed"])
         for w in weights["body"]:
             h = apply(h, w)
-        acc = (h.astype(np.float32) @ weights["head"].astype(np.float32)).astype(np.int32)
+        acc = (h.astype(np.float32) @ weights["head"][:, 0].astype(np.float32)).astype(np.int32)
         ref = ((acc + (1 << HEAD_SHIFT - 1)) >> HEAD_SHIFT).clip(-32768, 32767).astype(np.int16)
-        assert np.unique(ref[:, 0]).size > 100, "fixture collapsed"
-        fixtures.append((x, blocks(ref.reshape(batches, B, 8)).ravel(), ref[:, 0]))
-    times, wall = [], []
+        assert np.unique(ref).size > 100, "fixture collapsed"
+        fixtures.append((x, ref))
+    times = []
     with dispatch(fixtures[0][0].size, fixtures[0][1].nbytes) as run:
         for t in range(trials + 3):
-            x, ref, _ = fixtures[t % 2]
-            got, us = run(blocks(x.reshape(batches, B, INPUTS)), ~ref)
+            x, ref = fixtures[t % 2]
+            got, us = run(x, ~ref)
             np.testing.assert_array_equal(got.view(np.int16), ref)
             times.append(us)
-        for t in range(trials + 3):  # uint8 host rows in, scores out
-            x, _, scores = fixtures[t % 2]
-            t0 = perf_counter_ns()
-            got, _ = run(blocks(x.reshape(batches, B, INPUTS)))
-            out = got.view(np.int16).reshape(-1, 8, 8)[:, :, 0].copy()
-            wall.append((perf_counter_ns() - t0) / 1000)
-            np.testing.assert_array_equal(out.ravel(), scores)
     macs = batches * B * sum(w.size for w in (weights["embed"], weights["body"], weights["head"]))
     return summary(times[3:], macs, mode="pipe", batches=batches, events=batches * B,
-                   launch_Mev_s=round(batches * B / np.median(times[3:]), 2),
-                   host_Mev_s=round(batches * B / np.median(wall[3:]), 2))
+                   launch_Mev_s=round(batches * B / np.median(times[3:]), 2))
 
 
 if __name__ == "__main__":
