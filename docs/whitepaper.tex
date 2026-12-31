@@ -254,29 +254,23 @@ Table~\ref{tab:higgs-literature} places the result among published ones.
 \begin{table}[t]
 \centering
 \footnotesize
-\begin{tabularx}{\textwidth}{@{}lXcc@{}}
+\begin{tabularx}{\textwidth}{@{}lXccc@{}}
 \toprule
-Reference & Model & Test ROC AUC & Approx.\ parameters \\
+Reference & Model & ROC AUC & Accuracy & Weights \\
 \midrule
-Baldi et al.~\cite{baldi-higgs} & shallow neural network & 0.8620 & $\sim$9k \\
-Baldi et al.~\cite{baldi-higgs} & boosted decision trees & 0.8771 & n/a \\
-Baldi et al.~\cite{baldi-higgs} & deep neural network (ensemble of 5) & 0.8807 & $\sim$1.85M \\
-Grinsztajn et al.~\cite{grinsztajn-tabular} & multilayer perceptron & 0.836 & tuned / not fixed \\
-Grinsztajn et al.~\cite{grinsztajn-tabular} & NODE & 0.851 & tuned / not fixed \\
-Grinsztajn et al.~\cite{grinsztajn-tabular} & CatBoost / LightGBM & 0.852 & n/a \\
-Residual MLP, project README~\cite{higgs-resmlp} & 10 blocks of width 1,536, random data split & 0.885 & not stated \\
-This work & INT8 matrix-only network, 32 layers of width 128 & 0.8720 & 496k \\
+Baldi et al.~\cite{baldi-higgs} & boosted decision trees & 0.81 & -- & -- \\
+Baldi et al.~\cite{baldi-higgs} & 1 hidden layer of width 300 & 0.816 & -- & 9k \\
+Baldi et al.~\cite{baldi-higgs} & 4 hidden layers of width 300 & 0.885 & -- & 0.28M \\
+Sadowski et al.~\cite{sadowski-dark} & 8 hidden layers of width 300, 600 epochs & \textbf{0.896} & -- & 0.64M \\
+Ar\i k and Pfister~\cite{tabnet} & TabNet-M & -- & 78.84\% & 0.66M \\
+Residual MLP, project README~\cite{higgs-resmlp} & 10 blocks of width 1,536 & 0.885 & 79.99\% & -- \\
+This work & INT8 matrix-only network, 32 layers of width 128 & 0.872 & 78.66\% & 0.50M \\
 \bottomrule
 \end{tabularx}
-\caption{Reported HIGGS test ROC AUC from representative cited papers, plus the
-new result in this work. Cross-paper protocol details differ, so this
-table is best read as a landscape rather than as a strict leaderboard. The
-useful comparison is that the deployed model lands above generic MLPs and
-similar to strong tabular baselines, while remaining below the boosted trees
-and the large network ensemble of Baldi et al. The residual MLP is not peer reviewed; its 79.99\%
-accuracy is the highest we found reported. Parameter counts are
-order-of-magnitude only; for benchmark families that do not fix one architecture
-in the cited result, the count is marked as not directly comparable.}
+\caption{Published HIGGS results for models trained on millions of events. A dash means the source
+does not report the value. Test splits differ, so small differences are not meaningful. The residual MLP
+is not peer reviewed. Our network is well above the 2014 trees and shallow network, and below the best
+floating-point networks.}
 \label{tab:higgs-literature}
 \end{table}
 
@@ -698,6 +692,11 @@ AMD, \emph{AI Engine documentation (programming model and architecture)}.\newlin
 P. Baldi, P. Sadowski, and D. Whiteson, \emph{Searching for Exotic Particles in
 High-Energy Physics with Deep Learning}.\newline
 \url{https://arxiv.org/abs/1402.4735}
+
+\bibitem{sadowski-dark}
+P. Sadowski, J. Collado, D. Whiteson, and P. Baldi, \emph{Deep Learning, Dark
+Knowledge, and Dark Matter}, HEPML workshop, PMLR 42, 2015.\newline
+\url{https://proceedings.mlr.press/v42/sado14.html}
 
 \bibitem{uci-higgs}
 UCI Machine Learning Repository, \emph{HIGGS dataset}.\newline
