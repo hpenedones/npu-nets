@@ -21,6 +21,7 @@ from resmlp.xrt_env import ensure_xrt_python_path
 
 ensure_xrt_python_path()
 pytest.importorskip("pyxrt")
+pytest.importorskip("iron.common.aie_context")
 
 from iron.common.aie_context import AIEContext
 
@@ -39,8 +40,19 @@ def reference_residual_body(x, weights):
     return x_f32.astype(bfloat16)
 
 
-def reference_full_resmlp(x, embed_weight, embed_bias, residual_weights, head_weight, head_bias, num_classes):
+def reference_full_resmlp(
+    x,
+    embed_weight,
+    embed_bias,
+    residual_weights,
+    head_weight,
+    head_bias,
+    num_classes,
+    input_mean,
+    input_std,
+):
     x_f32 = x.astype(np.float32)
+    x_f32 = (x_f32 - input_mean) / input_std
     hidden = (x_f32 @ embed_weight.astype(np.float32) + embed_bias.astype(np.float32))
     hidden = hidden.astype(bfloat16).astype(np.float32)
     hidden = reference_residual_body(hidden.astype(bfloat16), residual_weights).astype(np.float32)
@@ -74,6 +86,17 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
     embed_weight[:input_dim, :] = rng.standard_normal((input_dim, H)).astype(np.float32) * scale
     embed_weight = embed_weight.astype(bfloat16)
     embed_bias = (rng.standard_normal((H,)).astype(np.float32) * scale).astype(bfloat16)
+    input_mean = rng.standard_normal((input_dim,)).astype(np.float32)
+    input_std = (rng.random(input_dim).astype(np.float32) + 0.5)
+    folded_embed_weight = np.zeros_like(embed_weight, dtype=np.float32)
+    folded_embed_weight[:input_dim] = (
+        embed_weight[:input_dim].astype(np.float32) / input_std[:, None]
+    )
+    folded_embed_weight = folded_embed_weight.astype(bfloat16)
+    folded_embed_bias = (
+        embed_bias.astype(np.float32)
+        - (input_mean / input_std) @ embed_weight[:input_dim].astype(np.float32)
+    ).astype(bfloat16)
 
     residual_weights = [
         (rng.standard_normal((H, H)).astype(np.float32) * scale).astype(bfloat16)
@@ -107,6 +130,8 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
             head_weight[:, :num_classes],
             head_bias[:num_classes],
             num_classes,
+            input_mean,
+            input_std,
         )
         for x in inputs_round1
     ]
@@ -119,6 +144,8 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
             head_weight[:, :num_classes],
             head_bias[:num_classes],
             num_classes,
+            input_mean,
+            input_std,
         )
         for x in inputs_round2
     ]
@@ -126,9 +153,9 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
     packed_residual_weights = np.stack(
         [np.asarray(to_tiled(w), dtype=bfloat16) for w in residual_weights]
     )
-    packed_embed_weight = np.asarray(to_tiled(embed_weight), dtype=bfloat16)
+    packed_embed_weight = np.asarray(to_tiled(folded_embed_weight), dtype=bfloat16)
     packed_embed_bias = np.asarray(
-        to_tiled(np.broadcast_to(embed_bias, (8, H)).copy()),
+        to_tiled(np.broadcast_to(folded_embed_bias, (8, H)).copy()),
         dtype=bfloat16,
     )
     packed_head_weight = np.asarray(to_tiled(head_weight), dtype=bfloat16)
@@ -183,8 +210,8 @@ def run_full_pipeline_test(H=32, B=8, cols=2, stream_depth=1, input_dim=28, num_
                 f"full pipeline round {round_idx} batch {batch_idx}",
                 ref,
                 got,
-                rtol=0.30,
-                atol=0.50,
+                rtol=0.05,
+                atol=0.02,
             )
 
     return ok

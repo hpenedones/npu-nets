@@ -6,6 +6,11 @@ matrix per compute tile, stream activations across the array as a conveyor
 belt, and evaluate the design on the HIGGS benchmark, where both throughput and
 latency matter.
 
+The current network goes one step further: every layer is a single INT8 matrix
+product with a hand-scheduled kernel, and it uses about 45 of the NPU's
+advertised 50 TOPS. It lives in [`benchmarks/pure`](benchmarks/pure/README.md).
+The rest of this README covers the first, smaller bf16 design in `resmlp`.
+
 The codebase is intentionally narrow. It keeps only the pieces needed to
 support that story:
 
@@ -19,14 +24,20 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 
 ## Headline results
 
-| Result | Value |
-| --- | --- |
-| Throughput | `H=32, L=30`, full-NPU, **14.08M samples/s** wall-clock at `B=64` (**2.44M** at `B=8`) |
-| Accuracy | `H=32, L=30`, **76.61%** test acc., **0.8507** ROC AUC |
-| CPU baseline (same host) | **0.98M** samples/s peak (12-core Ryzen AI, NumPy) — NPU is ~14× faster at best operating points |
-| Validated NPU platform | AMD Ryzen AI 9 HX 370 / XDNA 2 |
+| | First design (`H=32, L=30`, bf16) | Matrix-only network (INT8, width 128) |
+| --- | ---: | ---: |
+| Weights | 32k | 496k |
+| NPU test accuracy (500k events) | 77.21% | **78.17%** |
+| Events/s with host work | 16.5M (30-35M with larger dispatches) | **25M** |
+| Events/s, NPU dispatch only | 16.9M (39.7M with larger dispatches) | **45M** |
+| Share of the advertised 50 TOPS | about 1 TOPS at 16.9M events/s | **about 45 TOPS** |
+| Best CPU / iGPU on the same network | 1.53M / ~6M | 3.0M / 2.3M |
 
-## Direct mapping from network to hardware
+Matrix-only figures use 262,144 events per dispatch; 16,384 events already reach
+39 TOPS. A wider first design (`H=64`) reaches 77.70%. Validated on an AMD Ryzen
+AI 9 HX 370 (XDNA 2).
+
+## Direct mapping from network to hardware (first design)
 
 The logical deployment path is:
 
@@ -55,10 +66,16 @@ A few design rules follow directly from the hardware:
 - widths and batch sizes are chosen in multiples of 8 to match the MMUL path
 - the first tile runs the padded `32 -> H` embed; the last tile runs the
   padded `H -> 8` head; the remaining 30 tiles run the residual body
+- training-set standardization is folded into the embed weights at export, so
+  the NPU receives raw features and runs every learned operation on-array
 - the full 32-tile array is used end-to-end; there is no CPU embed or CPU head
-  on the inference hot path
-- the current leader is `H=32, L=30`, which reaches about `14.08M` samples/s at
+  or CPU normalization on the inference hot path
+- `H=32, L=30` reaches about `16.5M` samples/s at
   `B=64`
+
+Checkpoints created by the current training code include the normalization
+statistics needed for raw-input inference. Older checkpoints remain supported,
+but still expect standardized features on the host.
 
 This is the reason the codebase stays small: the model, runtime contract, and
 hardware mapping line up closely enough that the paper can be validated without
@@ -122,9 +139,11 @@ source /opt/xilinx/xrt/setup.sh
 
 `requirements.txt` covers the pip-installable Python dependencies kept in this
 repository. The hardware path still depends on a working XRT installation and
-an editable `IRON` checkout.
+an editable `IRON` checkout. The tested combination is `mlir-aie==1.2.1` with
+IRON at commit `897d04e`; `mlir-aie` 1.3.x removed APIs this code imports and
+hangs compilation.
 
-## Reproducing the paper path
+## Reproducing the first design
 
 ### 1. Prepare the full HIGGS cache
 
@@ -169,9 +188,12 @@ python -m resmlp.streaming_infer build/higgs_full_h32_l30/resmlp_best.pt \
   --bench-samples 50000000
 ```
 
-The paper throughput table uses `stream_depth=32` and reports `B=8` and `B=64`.
-The full-NPU checkpoint reaches about **2.44M samples/s** at `B=8` and
-**14.08M samples/s** at `B=64`.
+In this README, "batches per dispatch" is the `--stream-depth` flag: how many
+batches the host sends per kernel launch. It does not use more tiles; the same
+32 tiles loop over the batches. The paper throughput table uses 32 batches per
+dispatch and reports `B=8` and `B=64`.
+The raw-input full-NPU checkpoint (trained on the local AMD GPU, 20 epochs)
+measures **3.15M samples/s** at `B=8` and **16.5M samples/s** at `B=64`.
 
 ### 4. Compare to the same-host CPU baseline
 
@@ -183,8 +205,8 @@ python -m resmlp.cpu_baseline \
 ```
 
 On the same 12-core Ryzen AI host the peak CPU throughput is about
-`0.98M samples/s` (NumPy, `B=256`), so the NPU path is roughly `14×` faster at
-its best operating point and `17×` faster at `B=8`.
+`1.53M samples/s` (PyTorch, `B=4096`), so the NPU path is roughly `11×` faster
+at `B=64` and `~20×` at `B=128` with 64 batches per dispatch.
 
 ## Historical material
 

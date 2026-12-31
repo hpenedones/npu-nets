@@ -21,12 +21,13 @@ SUPPORTED_DATASETS = ('higgs',)
 SUPPORTED_TRAIN_AUGS = ('none',)
 
 
-class NormalizedTabularDataset(Dataset):
-    def __init__(self, features, labels, *, mean, std):
+class TabularDataset(Dataset):
+    def __init__(self, features, labels, *, mean, std, normalize=True):
         self.features = torch.as_tensor(features, dtype=torch.float32)
         self.labels = torch.as_tensor(labels, dtype=torch.long)
         self.mean = torch.as_tensor(mean, dtype=torch.float32)
         self.std = torch.as_tensor(std, dtype=torch.float32).clamp_min(1e-6)
+        self.normalize = normalize
         if self.features.ndim != 2:
             raise ValueError(f'Expected 2D features, got shape {tuple(self.features.shape)}')
         if self.labels.ndim != 1 or self.labels.shape[0] != self.features.shape[0]:
@@ -36,7 +37,18 @@ class NormalizedTabularDataset(Dataset):
         return self.features.shape[0]
 
     def __getitem__(self, idx):
-        return (self.features[idx] - self.mean) / self.std, int(self.labels[idx])
+        features = self.features[idx]
+        if self.normalize:
+            features = (features - self.mean) / self.std
+        return features, int(self.labels[idx])
+
+
+def get_input_normalization(dataset):
+    while isinstance(dataset, Subset):
+        dataset = dataset.dataset
+    if not isinstance(dataset, TabularDataset):
+        raise TypeError(f'Expected a HIGGS tabular dataset, got {type(dataset).__name__}')
+    return dataset.mean.clone(), dataset.std.clone()
 
 
 def _find_higgs_path(data_dir, names):
@@ -116,7 +128,7 @@ def _load_higgs_cache(data_dir='data'):
     return {'features': features_t, 'labels': labels_t}
 
 
-def load_higgs_datasets(data_dir='data', *, split_seed=DEFAULT_SPLIT_SEED):
+def load_higgs_datasets(data_dir='data', *, split_seed=DEFAULT_SPLIT_SEED, normalize=True):
     cache = _load_higgs_cache(data_dir=data_dir)
     if {'train_features', 'train_labels', 'test_features', 'test_labels'} <= set(cache):
         train_features = cache['train_features']
@@ -130,8 +142,12 @@ def load_higgs_datasets(data_dir='data', *, split_seed=DEFAULT_SPLIT_SEED):
 
         mean = train_features.mean(dim=0)
         std = train_features.std(dim=0).clamp_min(1e-6)
-        train_ds = NormalizedTabularDataset(train_features, train_labels, mean=mean, std=std)
-        test_ds = NormalizedTabularDataset(test_features, test_labels, mean=mean, std=std)
+        train_ds = TabularDataset(
+            train_features, train_labels, mean=mean, std=std, normalize=normalize
+        )
+        test_ds = TabularDataset(
+            test_features, test_labels, mean=mean, std=std, normalize=normalize
+        )
         return train_ds, test_ds
 
     features = cache['features']
@@ -140,10 +156,6 @@ def load_higgs_datasets(data_dir='data', *, split_seed=DEFAULT_SPLIT_SEED):
     if total < 2:
         raise ValueError('HIGGS dataset must contain at least 2 rows')
 
-    mean = features.mean(dim=0)
-    std = features.std(dim=0).clamp_min(1e-6)
-    full_ds = NormalizedTabularDataset(features, labels, mean=mean, std=std)
-
     test_size = max(1, int(round(total * HIGGS_TEST_FRACTION)))
     if test_size >= total:
         test_size = total // 10 or 1
@@ -151,7 +163,12 @@ def load_higgs_datasets(data_dir='data', *, split_seed=DEFAULT_SPLIT_SEED):
     perm = torch.randperm(total, generator=generator)
     test_idx = perm[:test_size].tolist()
     train_idx = perm[test_size:].tolist()
-    return Subset(full_ds, train_idx), Subset(full_ds, test_idx)
+
+    train_features = features[train_idx]
+    mean = train_features.mean(dim=0)
+    std = train_features.std(dim=0).clamp_min(1e-6)
+    dataset = TabularDataset(features, labels, mean=mean, std=std, normalize=normalize)
+    return Subset(dataset, train_idx), Subset(dataset, test_idx)
 
 
 def normalize_dataset_name(dataset_name):
@@ -183,10 +200,17 @@ def normalize_train_aug(train_aug):
     return key
 
 
-def load_datasets(dataset_name='higgs', data_dir='data', *, train_aug='none', split_seed=DEFAULT_SPLIT_SEED):
+def load_datasets(
+    dataset_name='higgs',
+    data_dir='data',
+    *,
+    train_aug='none',
+    split_seed=DEFAULT_SPLIT_SEED,
+    normalize=True,
+):
     normalize_dataset_name(dataset_name)
     normalize_train_aug(train_aug)
-    return load_higgs_datasets(data_dir=data_dir, split_seed=split_seed)
+    return load_higgs_datasets(data_dir=data_dir, split_seed=split_seed, normalize=normalize)
 
 
 def split_train_val(train_ds, val_size=DEFAULT_VAL_SIZE, split_seed=DEFAULT_SPLIT_SEED):
@@ -265,8 +289,14 @@ def get_eval_dataset(
     data_dir='data',
     val_size=DEFAULT_VAL_SIZE,
     split_seed=DEFAULT_SPLIT_SEED,
+    normalize=True,
 ):
-    train_ds, test_ds = load_datasets(dataset_name, data_dir=data_dir, split_seed=split_seed)
+    train_ds, test_ds = load_datasets(
+        dataset_name,
+        data_dir=data_dir,
+        split_seed=split_seed,
+        normalize=normalize,
+    )
     _, val_ds = split_train_val(train_ds, val_size=val_size, split_seed=split_seed)
 
     if split == 'val':

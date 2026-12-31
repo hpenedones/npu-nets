@@ -2,12 +2,12 @@
 PyTorch model for the residual MLP.
 
 Architecture:
-    D (flattened image input) → Linear → H
-    [y = relu(x @ W_i) + x]  × N layers   (NPU)
-    H → Linear → C classes
+    28 HIGGS features → Linear → 32
+    [y = relu(x @ W_i) + x]  × 30 layers   (NPU)
+    32 → Linear → 2 classes
 
-    The number of residual layers is configurable; the full-NPU pipeline uses
-    30 residual layers so embed and head each get one of the 32 NPU tiles.
+    The full-NPU pipeline assigns the embed, 30 residual layers, and head to
+    the 32 compute tiles.
 """
 
 import numpy as np
@@ -49,10 +49,10 @@ class ResMLP(nn.Module):
 
     def __init__(
         self,
-        hidden_dim=160,
-        num_layers=32,
-        num_classes=10,
-        input_dim=784,
+        hidden_dim=32,
+        num_layers=30,
+        num_classes=2,
+        input_dim=28,
         residual_bias=False,
         residual_init_scale=0.1,
     ):
@@ -79,11 +79,6 @@ class ResMLP(nn.Module):
             x = layer(x)
         return self.head(x)
 
-    def zero_linear_biases(self):
-        with torch.no_grad():
-            self.embed.bias.zero_()
-            self.head.bias.zero_()
-
     def export_residual_weights(self):
         """Export residual-layer weights as numpy bfloat16 arrays.
 
@@ -97,19 +92,34 @@ class ResMLP(nn.Module):
             weights.append(W.astype(bfloat16))
         return weights
 
-    def export_npu_weights(self):
-        """Backward-compatible alias for residual-layer export."""
-        return self.export_residual_weights()
-
-    def export_embed_weight(self, padded_input_dim=None):
+    def export_embed_weight(
+        self,
+        padded_input_dim=None,
+        *,
+        input_mean=None,
+        input_std=None,
+    ):
         """Export embed weights in NPU layout: `[input_dim, hidden_dim]`.
 
         When `padded_input_dim` is provided, zero-pad the input dimension so the
-        matrix can target an 8x8-tiled NPU kernel directly.
+        matrix can target an 8x8-tiled NPU kernel directly. Optional training
+        statistics fold input standardization into this linear projection.
         """
         from ml_dtypes import bfloat16
 
         weight = self.embed.weight.detach().cpu().float().numpy().T
+        if (input_mean is None) != (input_std is None):
+            raise ValueError("input_mean and input_std must be provided together")
+        if input_mean is not None:
+            mean = np.asarray(input_mean, dtype=np.float32)
+            std = np.asarray(input_std, dtype=np.float32)
+            expected_shape = (self.embed.in_features,)
+            if mean.shape != expected_shape or std.shape != expected_shape:
+                raise ValueError(
+                    f"Input normalization must have shape {expected_shape}, "
+                    f"got mean={mean.shape}, std={std.shape}"
+                )
+            weight = weight / np.maximum(std, 1e-6)[:, None]
         if padded_input_dim is not None:
             if padded_input_dim < weight.shape[0]:
                 raise ValueError(
@@ -121,11 +131,25 @@ class ResMLP(nn.Module):
             weight = padded
         return weight.astype(bfloat16)
 
-    def export_embed_bias(self):
-        """Export embed bias as a bf16 vector of shape `[hidden_dim]`."""
+    def export_embed_bias(self, *, input_mean=None, input_std=None):
+        """Export embed bias, optionally folding input standardization into it."""
         from ml_dtypes import bfloat16
 
-        return self.embed.bias.detach().cpu().float().numpy().astype(bfloat16)
+        bias = self.embed.bias.detach().cpu().float().numpy()
+        if (input_mean is None) != (input_std is None):
+            raise ValueError("input_mean and input_std must be provided together")
+        if input_mean is not None:
+            mean = np.asarray(input_mean, dtype=np.float32)
+            std = np.asarray(input_std, dtype=np.float32)
+            expected_shape = (self.embed.in_features,)
+            if mean.shape != expected_shape or std.shape != expected_shape:
+                raise ValueError(
+                    f"Input normalization must have shape {expected_shape}, "
+                    f"got mean={mean.shape}, std={std.shape}"
+                )
+            weight = self.embed.weight.detach().cpu().float().numpy().T
+            bias = bias - (mean / np.maximum(std, 1e-6)) @ weight
+        return bias.astype(bfloat16)
 
     def export_head_weight(self, padded_classes=None):
         """Export head weights in NPU layout: `[hidden_dim, num_classes]`.

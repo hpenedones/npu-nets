@@ -51,6 +51,19 @@ class HiggsStreamingInferenceService:
         self.stream_depth = stream_depth
         self.input_dim = ckpt.get("input_dim", 28)
         self.num_classes = ckpt.get("num_classes", 2)
+        if ("input_mean" in ckpt) != ("input_std" in ckpt):
+            raise ValueError("Checkpoint must contain both input_mean and input_std")
+        self.input_mean = None
+        self.input_std = None
+        if "input_mean" in ckpt:
+            self.input_mean = ckpt["input_mean"].detach().cpu().float().numpy()
+            self.input_std = ckpt["input_std"].detach().cpu().float().numpy()
+            expected_shape = (self.input_dim,)
+            if self.input_mean.shape != expected_shape or self.input_std.shape != expected_shape:
+                raise ValueError(
+                    f"Checkpoint input normalization must have shape {expected_shape}, "
+                    f"got mean={self.input_mean.shape}, std={self.input_std.shape}"
+                )
         self.residual_bias = bool(ckpt.get("residual_bias", False))
         self.epoch = ckpt["epoch"]
         self.eval_split = ckpt.get("eval_split", "test")
@@ -95,8 +108,15 @@ class HiggsStreamingInferenceService:
             [np.asarray(to_tiled(weight), dtype=bfloat16) for weight in residual_weights]
         )
 
-        embed_weight = self.model.export_embed_weight(padded_input_dim=self.npu_input_dim)
-        embed_bias = self.model.export_embed_bias()
+        embed_weight = self.model.export_embed_weight(
+            padded_input_dim=self.npu_input_dim,
+            input_mean=self.input_mean,
+            input_std=self.input_std,
+        )
+        embed_bias = self.model.export_embed_bias(
+            input_mean=self.input_mean,
+            input_std=self.input_std,
+        )
         head_weight = self.model.export_head_weight(padded_classes=self.npu_output_dim)
         head_bias = self.model.export_head_bias(padded_classes=self.npu_output_dim)
 
@@ -129,21 +149,19 @@ class HiggsStreamingInferenceService:
         tiled = np.broadcast_to(bias, (TILE_BLOCK, bias.shape[0])).copy()
         return np.asarray(to_tiled(tiled), dtype=bfloat16)
 
-    def _pad_features_stacked(self, features_SBD):
-        """(S, B, D) float32 → (S, B, D_padded) bf16 for the full-NPU path."""
-        padded = np.zeros((self.stream_depth, self.B, self.npu_input_dim), dtype=bfloat16)
-        padded[..., : self.input_dim] = features_SBD.astype(bfloat16)
-        return padded
-
-    def _pack_stacked(self, tensor_SBK):
-        """(S, B, K) bf16 → flat tiled buffer, shape (S*B*K,)."""
+    def _pack_features(self, features_SBD):
+        """(S, B, D) float32 -> zero-padded, bf16, 8x8-tiled flat buffer (S*B*K,)."""
         br = bc = TILE_BLOCK
-        S, B, K = tensor_SBK.shape
-        return (
-            tensor_SBK.reshape(S, B // br, br, K // bc, bc)
-            .transpose(0, 1, 3, 2, 4)
-            .reshape(-1)
+        S, B, K = self.stream_depth, self.B, self.npu_input_dim
+        padded = torch.zeros(S, B, K, dtype=torch.float32)
+        padded[..., : self.input_dim] = torch.from_numpy(np.ascontiguousarray(features_SBD))
+        tiled = (
+            padded.to(torch.bfloat16)
+            .view(S, B // br, br, K // bc, bc)
+            .permute(0, 1, 3, 2, 4)
+            .contiguous()
         )
+        return tiled.view(torch.int16).numpy().reshape(-1).view(bfloat16)
 
     def _detile_stacked(self, flat_SBK, width):
         """(S*B*K,) tiled bf16 → (S, B, K) float32."""
@@ -162,10 +180,8 @@ class HiggsStreamingInferenceService:
             timings[key] = timings.get(key, 0.0) + elapsed
 
     def _prepare_packed_input(self, features_SBD, timings=None):
-        tensor_SBK = self._pad_features_stacked(features_SBD)
-
         pack_t0 = time.perf_counter()
-        packed_input = self._pack_stacked(tensor_SBK)
+        packed_input = self._pack_features(features_SBD)
         self._add_timing(timings, "pack_s", time.perf_counter() - pack_t0)
         return packed_input
 
@@ -419,6 +435,7 @@ def main():
         data_dir=args.data_dir,
         val_size=service.val_size,
         split_seed=service.split_seed,
+        normalize=service.input_mean is None,
     )
 
     if args.bench_samples is not None:

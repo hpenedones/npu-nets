@@ -18,11 +18,6 @@ import torch
 
 from resmlp.model import ResMLP
 
-# Paper configuration
-CONFIGS = {
-    "retained": {"hidden_dim": 32, "num_layers": 30},
-}
-
 INPUT_DIM = 28
 NUM_CLASSES = 2
 
@@ -123,15 +118,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="CPU throughput baseline for the residual MLP"
     )
-    parser.add_argument(
-        "--configs", nargs="*", default=["retained"],
-        choices=list(CONFIGS.keys()),
-        help="Which paper configurations to benchmark (default: retained)",
-    )
-    parser.add_argument("--hidden-dim", type=int, default=None,
-                        help="Override hidden dim (runs a single custom config)")
-    parser.add_argument("--num-layers", type=int, default=None,
-                        help="Override num layers (runs a single custom config)")
+    parser.add_argument("--hidden-dim", type=int, default=32)
+    parser.add_argument("--num-layers", type=int, default=30)
     parser.add_argument(
         "--batch-sizes", nargs="+", type=int,
         default=[8, 64, 256, 1024, 4096],
@@ -141,21 +129,18 @@ def main(argv=None):
                         help="Total samples per benchmark run")
     args = parser.parse_args(argv)
 
-    torch.set_num_threads(torch.get_num_threads())
     print(f"CPU baseline benchmark")
     print(f"  PyTorch {torch.__version__}")
     print(f"  Threads: {torch.get_num_threads()}")
     print(f"  NumPy {np.__version__}")
 
-    if args.hidden_dim is not None or args.num_layers is not None:
-        h = args.hidden_dim or 32
-        l = args.num_layers or 30
-        run_config("custom", h, l, args.batch_sizes, args.num_samples)
-    else:
-        for name in args.configs:
-            cfg = CONFIGS[name]
-            run_config(name, cfg["hidden_dim"], cfg["num_layers"],
-                       args.batch_sizes, args.num_samples)
+    run_config(
+        "HIGGS full-NPU",
+        args.hidden_dim,
+        args.num_layers,
+        args.batch_sizes,
+        args.num_samples,
+    )
 
     print(f"\n{'='*60}")
     print("Done.")
