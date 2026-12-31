@@ -27,7 +27,7 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 | | First design (`H=32, L=30`, bf16) | Matrix-only network (INT8, width 128) |
 | --- | ---: | ---: |
 | Weights | 32k | 496k |
-| NPU test accuracy (500k events) | 77.21% | **78.17%** |
+| NPU test accuracy (500k events) | 77.21% | **78.66%** |
 | Events/s with host work | 16.5M (30-35M with larger dispatches) | **51M** |
 | TOPS (50 advertised) | about 1 | **51** |
 | Best CPU / iGPU on the same network | 1.53M / ~6M | 2.9M / 2.3M |

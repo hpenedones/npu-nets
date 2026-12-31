@@ -47,8 +47,9 @@ redesign the layer and its instruction schedule together. Each layer becomes a
 single uint8 $\times$ int8 matrix product: the ReLU, the skip connection and the
 bias are all part of that product. A small generator emits a schedule that starts
 one matrix instruction per cycle and keeps the matrix unit busy 98\% of the time
-in isolation. The resulting 32-layer network has 496k weights. Trained on HIGGS,
-it scores 78.17\% on the 500k-event test set on the NPU, bit-exact with an
+in isolation. The resulting 32-layer network has 496k weights. Trained on HIGGS
+to imitate a larger floating-point network,
+it scores 78.66\% on the 500k-event test set on the NPU, bit-exact with an
 integer reference. From raw features in host memory to scores in host memory, it
 sustains 51M events/s, or 51 TOPS, with the NPU clock near 1.75~GHz; an earlier
 session with a slower clock gave about 45 TOPS. The faster rate is roughly $18\times$ our best
@@ -76,6 +77,12 @@ The central result is co-design: once the layer is shaped so that nothing but
 matrix instructions remains in its inner loop, a trained network reaches the advertised 50 TOPS. The bottleneck of our earlier design was the kernel,
 not the array or its memory. Once the kernel was fast, the host became the
 bottleneck, and letting the array reorder its own input removed that too.
+
+For comparison, Taka et al.~\cite{taka-gemm} report up to 38 INT8 TOPS on XDNA~2, end to end,
+for general matrix multiplication. That is a harder problem: our weights are fixed and already
+on the chip, and the design runs only this one network. The two results show different things.
+Theirs is what a general library routine can reach, ours what a network shaped for the chip can reach.
+
 HIGGS classifiers, tabular-learning models, FPGA trigger
 systems, and spatial accelerators provide context
 \cite{baldi-higgs,xgboost-kdd,lightgbm-nips,catboost-paper,rtdl-revisiting,grinsztajn-tabular,tabnet,node-paper,duarte-fpga,hls4ml,dadiannao,eyeriss,tpu-isca17}.
@@ -193,7 +200,8 @@ train/test splits \cite{jxie-higgs}. The local cache materializer produces a
 fixed 10.5M-example train split and a fixed 500k-example test split. Training
 holds out 100k examples from the train split for model selection, leaving 10.4M
 examples for optimization. Hyperparameters and checkpoints are chosen on the
-validation examples only; no choice uses the 500k-example test split.
+validation examples only; no choice uses the 500k-example test split. Some
+exploratory runs were scored on it automatically, but those scores were not used.
 
 The network is trained with the same integer arithmetic it uses on the NPU. The
 forward pass rounds and clips weights and activations exactly as the kernel does, and
@@ -210,12 +218,20 @@ The relevant bar is therefore not ``beat every HIGGS leaderboard'', but ``land
 in a credible baseline band while preserving a deployment shape the NPU can
 actually exploit''.
 
+\paragraph{Learning from a teacher.}
+We first train a larger floating-point network, the teacher, on the same 10.4M examples. It is a
+residual network with 10.7M weights and dropout, and it reaches 79.23\% on the validation examples.
+Our network is then trained to match the teacher's predicted probabilities instead of the 0/1
+labels, a technique called distillation~\cite{hinton-distillation}. The teacher is not used after
+training, so it costs nothing on the NPU.
+
+\paragraph{Optimization.}
 The hidden layers use Muon~\cite{muon} (orthogonalized momentum updates) with peak learning rate
 0.002 and decoupled weight decay 1.0 applied to the correction, not to the
 skip diagonal. The first and last layers use Adam with peak learning rate 0.002. Both follow a
-cosine schedule for 15 epochs at batch size 4,096. The best of the current
-and averaged weights is kept, checked every 1,000 steps. One run takes about 20 minutes on
-the integrated Radeon 890M.
+cosine schedule for 30 epochs at batch size 4,096. The current or averaged weights with the
+best validation AUC are kept, checked every 1,000 steps. On the integrated Radeon 890M the teacher takes
+about 35 minutes and our network about 40.
 
 Depth makes this network sensitive to the learning rate, because every update changes all
 30 layers at once. A Muon rate of 0.02 collapsed to a constant output. A rate
@@ -230,7 +246,9 @@ final run, at least 122 of 128 channels were active in every layer.
 Table~\ref{tab:higgs-full-results} compares the new network with our earlier
 designs. It is more accurate than either, although its weights
 and activations have only 8 bits. Every raw output of the NPU equals the integer
-reference, so nothing is lost between training and deployment.
+reference, so nothing is lost between training and deployment. Compared with the same
+network trained on the labels alone, the teacher and the longer schedule add 0.49 points on
+the test set (paired standard error 0.04).
 Table~\ref{tab:higgs-literature} places the result among published ones.
 
 \begin{table}[t]
@@ -246,7 +264,8 @@ Baldi et al.~\cite{baldi-higgs} & deep neural network (ensemble of 5) & 0.8807 &
 Grinsztajn et al.~\cite{grinsztajn-tabular} & multilayer perceptron & 0.836 & tuned / not fixed \\
 Grinsztajn et al.~\cite{grinsztajn-tabular} & NODE & 0.851 & tuned / not fixed \\
 Grinsztajn et al.~\cite{grinsztajn-tabular} & CatBoost / LightGBM & 0.852 & n/a \\
-This work & INT8 matrix-only network, 32 layers of width 128 & 0.8673 & 496k \\
+Residual MLP, project README~\cite{higgs-resmlp} & 10 blocks of width 1,536, random data split & 0.885 & not stated \\
+This work & INT8 matrix-only network, 32 layers of width 128 & 0.8720 & 496k \\
 \bottomrule
 \end{tabularx}
 \caption{Reported HIGGS test ROC AUC from representative cited papers, plus the
@@ -254,7 +273,8 @@ new result in this work. Cross-paper protocol details differ, so this
 table is best read as a landscape rather than as a strict leaderboard. The
 useful comparison is that the deployed model lands above generic MLPs and
 similar to strong tabular baselines, while remaining below the boosted trees
-and the large network ensemble of Baldi et al. Parameter counts are
+and the large network ensemble of Baldi et al. The residual MLP is not peer reviewed; its 79.99\%
+accuracy is the highest we found reported. Parameter counts are
 order-of-magnitude only; for benchmark families that do not fix one architecture
 in the cited result, the count is marked as not directly comparable.}
 \label{tab:higgs-literature}
@@ -269,13 +289,55 @@ Network & Arithmetic & Weights & Test accuracy & ROC AUC \\
 \midrule
 First design, width 32 & bf16 & 32k & 77.21\% & 0.858 \\
 First design, width 64 & bf16 & 125k & 77.70\% & 0.862 \\
-\textbf{Matrix-only, width 128} & \textbf{INT8} & \textbf{496k} & \textbf{78.17\%} & \textbf{0.867} \\
+Matrix-only, width 128, labels only & INT8 & 496k & 78.17\% & 0.867 \\
+\textbf{Matrix-only, width 128, with teacher} & \textbf{INT8} & \textbf{496k} & \textbf{78.66\%} & \textbf{0.872} \\
 \bottomrule
 \end{tabular}
 \caption{Accuracy on the fixed 500k-event HIGGS test split. Accuracies are measured on the
-NPU. The AUC values of the first design come from its fp32 evaluation; the AUC of the new
-network is measured on the NPU. The new network is a single training run with one seed.}
+NPU. The AUC values of the first design come from its fp32 evaluation; the AUC of the matrix-only
+networks is measured on the NPU. Each row is a single training run. The labels-only network was
+trained for 15 epochs, the one with a teacher for 30.}
 \label{tab:higgs-full-results}
+\end{table}
+
+\paragraph{What limits accuracy.}
+Table~\ref{tab:ablations} changes one thing at a time in shorter training runs.
+\begin{itemize}
+  \item \textbf{The teacher helps most.} It adds about 0.8 points in short runs and about 0.35 in
+        15-epoch runs.
+  \item \textbf{INT8 is not the problem.} With a teacher, removing all rounding does not improve
+        accuracy.
+  \item \textbf{Depth matters, with diminishing returns.} Half the layers lose 0.8 points. Twice as
+        many gain almost nothing and would halve the speed.
+  \item \textbf{Other ways to spend the compute did not help.} A wider, shallower network was worse,
+        and passing twice through the same layers gave no gain.
+\end{itemize}
+Training longer adds little: with a teacher, three seeds reached 78.63--78.64\% on the validation
+examples after 15 epochs, and the final 30-epoch run 78.66\%.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lcrcc@{}}
+\toprule
+Network (5 epochs) & Teacher & Work per event & Validation accuracy & ROC AUC \\
+\midrule
+This design, two seeds & no & $1\times$ & 77.75\%, 77.86\% & 0.863, 0.864 \\
+\quad without rounding & no & $1\times$ & 78.17\% & 0.867 \\
+\quad four input bytes per feature & no & $1\times$ & 77.25\% & 0.859 \\
+\midrule
+\textbf{This design} & yes & $1\times$ & \textbf{78.57\%} & \textbf{0.870} \\
+\quad without rounding & yes & $1\times$ & 78.57\% & 0.871 \\
+\quad 14 hidden layers instead of 30 & yes & $0.5\times$ & 77.74\% & 0.863 \\
+\quad 7 hidden layers of width 256 & yes & $0.9\times$ & 77.82\% & 0.862 \\
+\quad same 30 layers used twice & yes & $2\times$ & 78.44\% & 0.870 \\
+\quad 60 hidden layers & yes & $2\times$ & 78.62\% & 0.872 \\
+\bottomrule
+\end{tabular}
+\caption{Short training runs on the GPU, scored on the 100k validation examples. Except for the
+first row, each is a single run, so differences of about 0.1 points are not meaningful.
+Work counts multiply--adds relative to this design, rounded.}
+\label{tab:ablations}
 \end{table}
 
 \subsection{Throughput and use of the advertised TOPS}
@@ -318,7 +380,8 @@ Events per dispatch & Time & TOPS & Events/s & TOPS (range) \\
 mode. Values are medians over five runs in one session, and the range covers those runs.
 ``One dispatch alone'' times launch to completion. ``Streaming'' goes from
 raw float features to scores, both in host memory, over about 8M events (the
-test set repeated).}
+test set repeated). Speed does not depend on the weight values: these runs used the labels-only
+network, and a repeat with the final one gave streaming rates of 30.9, 44.7, 50.1 and 51.0 TOPS.}
 \label{tab:higgs-throughput}
 \end{table}
 
@@ -378,17 +441,17 @@ with 12 threads; the GPU path uses eager PyTorch on ROCm.
 \toprule
 Path & Best batch size & Events/s & Test accuracy \\
 \midrule
-CPU, float32 & 4,096  & 0.49M & 78.15\% \\
-CPU, INT8    & 16,384 & 2.9M & 78.15\% \\
-GPU, float32 & 262,144 & 0.60M & 78.15\% \\
-GPU, float16 & 4,096  & 2.3M & 78.17\% \\
-\textbf{NPU, INT8, with host} & 262,144 per dispatch & \textbf{52M} & \textbf{78.17\%} \\
+CPU, float32 & 4,096  & 0.42M & 78.66\% \\
+CPU, INT8    & 16,384 & 2.9M & 78.66\% \\
+GPU, float32 & 262,144 & 0.59M & 78.66\% \\
+GPU, float16 & 4,096  & 2.3M & 78.66\% \\
+\textbf{NPU, INT8, with host} & 262,144 per dispatch & \textbf{52M} & \textbf{78.66\%} \\
 \bottomrule
 \end{tabular}
 \caption{The same trained network on the three processors of one chip. CPU and GPU
 rows are the best of the batch sizes tried, from 256 to 65,536 on the CPU and 4,096 to
-262,144 on the GPU. Rounding differs slightly between backends,
-hence the small accuracy differences.}
+262,144 on the GPU. Rounding differs slightly between backends, but the accuracies agree to the
+precision shown.}
 \label{tab:cpu-baseline}
 \end{table}
 
@@ -410,9 +473,8 @@ normal desktop use during all measurements.
         because the layer contains nothing but the matrix product.
   \item \textbf{The host needs the same care as the kernel.} Avoidable host work was hiding half
         of the throughput.
-  \item \textbf{More compute helped, modestly.} Sixteen times more weights
-        gained about one point of accuracy over the 32-wide network. Training also
-        changed, so this is not a controlled scaling study.
+  \item \textbf{Better training beat doubling the compute.} The teacher and longer training
+        added half a point of accuracy at no cost in speed. Doubling the depth added almost nothing.
 \end{itemize}
 
 The approach has costs. The schedule depends on exact instruction timings, and
@@ -424,12 +486,13 @@ design suits throughput rather than microsecond latency.
 \section{Conclusion and next steps}
 
 A 32-layer INT8 network, built only from matrix products and trained on HIGGS,
-sustains 51 TOPS on an NPU advertised at 50, host work included, and scores 78.17\% on the test
-set. The gain came from removing everything except matrix instructions from the inner loop, and
+sustains 51 TOPS on an NPU advertised at 50, host work included, and scores 78.66\% on the test
+set. The speed came from removing everything except matrix instructions from the inner loop, and
 then everything avoidable from the host.
 
-The most direct next steps are to test whether wider layers or repeated
-passes through the same layers turn the available compute into more accuracy, and to repeat training with several seeds. Energy use remains unmeasured.
+Wider layers, repeated passes and doubled depth did not turn more compute into much more accuracy.
+The next things to try are a stronger teacher and a different kind of layer, provided it still
+fits the schedule. Energy use remains unmeasured.
 
 \clearpage
 \appendix
@@ -533,8 +596,8 @@ one, and the last tile restores the original order when it writes the scores.
 \label{app:python-to-artifact}
 
 The new network lives in \path{benchmarks/pure}. \path{model.py} defines the
-network and its integer arithmetic, and \path{train.py} trains it and exports int8
-weights. \path{schedule.py} generates the layer code, and \path{kernel.cc} holds
+network and its integer arithmetic, \path{teacher.py} trains the teacher, and \path{train.py}
+trains the network and exports int8 weights. The final weights are included as \path{weights.npz}. \path{schedule.py} generates the layer code, and \path{kernel.cc} holds
 the output head. \path{array.py} uses IRON and MLIR-AIE (Multi-Level Intermediate
 Representation for AI Engine) to place one layer per tile, connect the tiles in a
 snake, and run the checks and measurements. \path{baseline.py} runs the same weights
@@ -722,6 +785,21 @@ Particle Physics}, 2021.\newline
 K. Jordan et al., \emph{Muon: An optimizer for hidden layers in neural
 networks}, 2024.\newline
 \url{https://kellerjordan.github.io/posts/muon/}
+
+\bibitem{hinton-distillation}
+G. Hinton, O. Vinyals, and J. Dean, \emph{Distilling the Knowledge in a Neural
+Network}, 2015.\newline
+\url{https://arxiv.org/abs/1503.02531}
+
+\bibitem{taka-gemm}
+E. Taka, A. Roesti, J. Melber, P. Vasireddy, K. Denolf, and D. Marculescu,
+\emph{Striking the Balance: GEMM Performance Optimization Across Generations of
+Ryzen AI NPUs}, 2025.\newline
+\url{https://arxiv.org/abs/2512.13282}
+
+\bibitem{higgs-resmlp}
+\emph{HIGGS-Classification}, GitHub project.\newline
+\url{https://github.com/pradhyumnaag30/HIGGS-Classification}
 
 \end{thebibliography}
 

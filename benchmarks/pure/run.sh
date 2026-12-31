@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # run.sh build|run|both resident|pipe|higgs N     (N = repetitions or batches)
-# higgs uses $WEIGHTS (default build/pure/trained/weights.npz) and $HIGGS.
+# higgs uses $WEIGHTS (default benchmarks/pure/weights.npz) and $HIGGS.
 # CYCLES=1 run.sh both resident N: also read each core's cycle counter.
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
 action=$1; mode=$2; n=$3
 [[ $action =~ ^(build|run|both)$ && $mode =~ ^(resident|pipe|higgs)$ && $n =~ ^[1-9][0-9]*$ ]] || exit 2
 dir="$root/build/pure/${mode}_$n${CYCLES:+_cycles}"; mkdir -p "$dir"
-export WEIGHTS=$(realpath -m "${WEIGHTS:-$root/build/pure/trained/weights.npz}")
+export WEIGHTS=$(realpath -m "${WEIGHTS:-$here/weights.npz}")
 export HIGGS=${HIGGS:-$root/data/higgs_full/HIGGS.pt}
 cd "$dir"
 source /opt/xilinx/xrt/setup.sh >/dev/null
