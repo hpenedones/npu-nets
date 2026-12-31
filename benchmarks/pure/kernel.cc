@@ -15,9 +15,9 @@ extern "C" void head(uint8_t *__restrict x, int8_t *__restrict w, int16_t *__res
         for (int k = 1; k < 16; ++k)
             acc.mac(aie::load_v<64>(x + 64 * k), aie::load_v<64>(w + 64 * k));
         auto v = acc.to_vector<int16_t>(HEAD_SHIFT);
-        aie::store_v(y, v.extract<32>(0));
-        aie::store_v(y + 32, v.extract<32>(1));
-        x += 1024; y += 64;
+        for (int r = 0; r < 8; ++r)  // column 0 only, back in the host's event order
+            y[8 * r + row] = v[8 * r];
+        x += 1024;
     }
     aie::set_rounding(rnd);
     aie::set_saturation(sat);

@@ -7,8 +7,8 @@ belt, and evaluate the design on the HIGGS benchmark, where both throughput and
 latency matter.
 
 The current network goes one step further: every layer is a single INT8 matrix
-product with a hand-scheduled kernel, and it uses about 45 of the NPU's
-advertised 50 TOPS. It lives in [`benchmarks/pure`](benchmarks/pure/README.md).
+product with a hand-scheduled kernel, and it sustains about 51 TOPS
+on an NPU advertised at 50, host work included. It lives in [`benchmarks/pure`](benchmarks/pure/README.md).
 The rest of this README covers the first, smaller bf16 design in `resmlp`.
 
 The codebase is intentionally narrow. It keeps only the pieces needed to
@@ -28,13 +28,15 @@ The paper itself lives in `docs/whitepaper.tex` and `docs/whitepaper.pdf`.
 | --- | ---: | ---: |
 | Weights | 32k | 496k |
 | NPU test accuracy (500k events) | 77.21% | **78.17%** |
-| Events/s with host work | 16.5M (30-35M with larger dispatches) | **25M** |
-| Events/s, NPU dispatch only | 16.9M (39.7M with larger dispatches) | **45M** |
-| Share of the advertised 50 TOPS | about 1 TOPS at 16.9M events/s | **about 45 TOPS** |
-| Best CPU / iGPU on the same network | 1.53M / ~6M | 3.0M / 2.3M |
+| Events/s with host work | 16.5M (30-35M with larger dispatches) | **51M** |
+| TOPS (50 advertised) | about 1 | **51** |
+| Best CPU / iGPU on the same network | 1.53M / ~6M | 2.9M / 2.3M |
 
-Matrix-only figures use 262,144 events per dispatch; 16,384 events already reach
-39 TOPS. A wider first design (`H=64`) reaches 77.70%. Validated on an AMD Ryzen
+Matrix-only figures use 262,144 events per dispatch, from raw features to
+scores; 16,384 events already reach 45 TOPS. The NPU clock was near 1.75 GHz; an
+earlier session with a slower clock gave about 45 TOPS.
+
+A wider first design (`H=64`) reaches 77.70%. Validated on an AMD Ryzen
 AI 9 HX 370 (XDNA 2).
 
 ## Direct mapping from network to hardware (first design)
