@@ -1,6 +1,7 @@
-"""Quantization-aware HIGGS training of `Net`.
+r"""Quantization-aware HIGGS training of `Net`.
 
-HSA_OVERRIDE_GFX_VERSION=11.0.0 python -m benchmarks.pure.train --out build/pure
+HSA_OVERRIDE_GFX_VERSION=11.0.0 python -m benchmarks.pure.train \
+    --out build/pure/student --teacher build/pure/teacher/logits.pt --epochs 30
 """
 import argparse
 import json
@@ -41,12 +42,15 @@ def main():
     p.add_argument("--adam-lr", type=float, default=2e-3)
     p.add_argument("--decay", type=float, default=1.0, help="weight decay on the body, excluding the skip")
     p.add_argument("--layers", type=int, default=30)
+    p.add_argument("--seed", type=int, default=1234, help="initialization and batch order, not the split")
+    p.add_argument("--teacher", type=Path, help="logits from benchmarks.pure.teacher, used instead of the labels")
+    p.add_argument("--test", action="store_true", help="score the test set at the end; for final runs only")
     p.add_argument("--max-steps", type=int, default=0, help="stop early without touching the test set")
     p.add_argument("--data", default="data/higgs_full/HIGGS.pt")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    torch.manual_seed(1234)
+    torch.manual_seed(a.seed)
 
     data = torch.load(a.data, weights_only=True, mmap=True)
     raw, labels = data["train_features"], data["train_labels"].float().reshape(-1)
@@ -58,6 +62,8 @@ def main():
     hi = torch.from_numpy(np.quantile(sample.numpy(), 0.9995, axis=0)).float()
     x = torch.cat([quantize_inputs(r, lo, hi) for r in raw.split(500_000)])
     xt, yt = x[train].to(dev), labels[train].to(dev)
+    if a.teacher:
+        yt = torch.load(a.teacher, weights_only=True)[train].float().sigmoid().to(dev)
     xv, yv = x[val].to(dev), labels[val]
     del x, raw, sample
 
@@ -68,7 +74,7 @@ def main():
     total = int(a.epochs * per_epoch)
     ema = [q.detach().clone() for q in net.parameters()]
     print(f"{sum(q.numel() for q in net.parameters()):,} parameters, {total} steps on {dev}", flush=True)
-    best = (0.0, "", None)
+    best = (0.0, "", None, 0.0)
 
     @torch.no_grad()
     def checkpoint(step):
@@ -79,10 +85,11 @@ def main():
             for q, v in zip(net.parameters(), params):
                 q.copy_(v)
             s = scores(net, xv)
-            acc = ((s > 0) == yv).float().mean().item()
-            found.append(f"{name}: acc={acc:.4f} auc={roc_auc_score(yv, s):.4f}")
-            if acc > best[0]:
-                best = (acc, f"{name} at step {step}", net.export())
+            acc, auc = ((s > 0) == yv).float().mean().item(), roc_auc_score(yv, s)
+            ce = F.binary_cross_entropy_with_logits(s, yv).item()
+            found.append(f"{name}: acc={acc:.4f} auc={auc:.4f} ce={ce:.4f}")
+            if auc > best[0]:  # AUC is less noisy than accuracy on 100k events
+                best = (auc, f"{name} at step {step}", net.export(), acc)
                 np.savez(a.out / "weights.npz", lo=lo.numpy(), hi=hi.numpy(), **best[2])
         for q, v in zip(net.parameters(), raw_params):
             q.copy_(v)
@@ -114,12 +121,16 @@ def main():
             running = 0.0
         if step + 1 == a.max_steps:
             return
-    acc, name, weights = best
+    auc, name, weights, acc = best
+    report = dict(selected=name, val_accuracy=acc, val_auc=auc, epochs=a.epochs)
+    if not a.test:
+        print(report, flush=True)
+        return
     test = quantize_inputs(data["test_features"], lo, hi).numpy()
     truth = data["test_labels"].numpy().reshape(-1)
     s = np.concatenate([integer_forward(b, weights)[:, 0] for b in np.array_split(test, 64)])
-    report = dict(selected=name, val_accuracy=acc, test_accuracy=float(((s > 0) == truth).mean()),
-                  test_auc=float(roc_auc_score(truth, s)), epochs=a.epochs, n_test=len(truth))
+    report |= dict(test_accuracy=float(((s > 0) == truth).mean()),
+                   test_auc=float(roc_auc_score(truth, s)), n_test=len(truth))
     (a.out / "scores.json").write_text(json.dumps(report, indent=2) + "\n")
     print(report, flush=True)
 

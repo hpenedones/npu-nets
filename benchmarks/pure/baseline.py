@@ -1,6 +1,6 @@
 """Same trained network on this machine's CPU and integrated GPU.
 
-HSA_OVERRIDE_GFX_VERSION=11.0.0 python -m benchmarks.pure.baseline build/pure/trained/weights.npz
+HSA_OVERRIDE_GFX_VERSION=11.0.0 python -m benchmarks.pure.baseline benchmarks/pure/weights.npz
 
 Every path starts from uint8 rows in host memory and ends with scores there.
 Accuracy is printed because each backend rounds slightly differently.
